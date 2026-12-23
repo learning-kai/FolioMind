@@ -39,7 +39,7 @@ export const WebVaultPanel: React.FC<WebVaultPanelProps> = ({ liveStage, onNotif
   const [urlInput, setUrlInput] = useState("");
   const [noteInput, setNoteInput] = useState("");
   const [clipping, setClipping] = useState(false);
-  const [reanalyzingId, setReanalyzingId] = useState<string | null>(null);
+  const [runningJobIds, setRunningJobIds] = useState<string[]>([]);
 
   const [searchQuery, setSearchQuery] = useState("");
   const [debouncedSearch, setDebouncedSearch] = useState("");
@@ -110,17 +110,33 @@ export const WebVaultPanel: React.FC<WebVaultPanelProps> = ({ liveStage, onNotif
       .getWebDavSyncStatus()
       .then(setSyncStatus)
       .catch(() => {});
+    api
+      .getWebBackgroundJobs()
+      .then(setRunningJobIds)
+      .catch(() => {});
 
     let unlistenClip: (() => void) | undefined;
+    let unlistenJobs: (() => void) | undefined;
     let unlistenSync: (() => void) | undefined;
     let unlistenUpdated: (() => void) | undefined;
     api
       .onWebClipped((saved) => {
-        setItems((prev) => [saved, ...prev.filter((x) => x.id !== saved.id)]);
-        onNotify(`浏览器插件已收录：${saved.title}`);
+        setItems((prev) => {
+          const exists = prev.some((x) => x.id === saved.id);
+          return exists
+            ? prev.map((x) => (x.id === saved.id ? saved : x))
+            : [saved, ...prev];
+        });
       })
       .then((fn) => {
         unlistenClip = fn;
+      });
+    api
+      .onWebJobs((ids) => {
+        setRunningJobIds(ids);
+      })
+      .then((fn) => {
+        unlistenJobs = fn;
       });
     api
       .onWebSyncStatus((st) => {
@@ -138,6 +154,7 @@ export const WebVaultPanel: React.FC<WebVaultPanelProps> = ({ liveStage, onNotif
       });
     return () => {
       unlistenClip?.();
+      unlistenJobs?.();
       unlistenSync?.();
       unlistenUpdated?.();
     };
@@ -187,13 +204,35 @@ export const WebVaultPanel: React.FC<WebVaultPanelProps> = ({ liveStage, onNotif
   }, [items]);
 
   const filteredItems = useMemo(() => {
-    const q = debouncedSearch.trim().toLowerCase();
-    return items.filter((it) => {
+    const tokens = debouncedSearch
+      .trim()
+      .toLowerCase()
+      .split(/\s+/)
+      .filter(Boolean);
+    const matched = items.filter((it) => {
       if (selectedCategory !== "全部" && it.category !== selectedCategory) return false;
       if (selectedType !== "全部" && it.site_type !== selectedType) return false;
-      if (!q) return true;
-      return (searchHaystacks.get(it.id) || "").includes(q);
+      if (tokens.length === 0) return true;
+      const hay = searchHaystacks.get(it.id) || "";
+      return tokens.every((tk) => hay.includes(tk));
     });
+    if (tokens.length === 0) return matched;
+    const scoreItem = (it: SavedWebsite) => {
+      let s = 0;
+      const titleL = (it.title || "").toLowerCase();
+      const posL = (it.site_positioning || "").toLowerCase();
+      const domL = (it.domain || "").toLowerCase();
+      const catL = (it.category || "").toLowerCase();
+      const tagL = [...it.tags, ...(it.core_features || [])].join(" ").toLowerCase();
+      for (const tk of tokens) {
+        if (titleL.includes(tk)) s += 50;
+        if (posL.includes(tk)) s += 35;
+        if (tagL.includes(tk)) s += 25;
+        if (domL.includes(tk) || catL.includes(tk)) s += 20;
+      }
+      return s;
+    };
+    return [...matched].sort((a, b) => scoreItem(b) - scoreItem(a));
   }, [items, searchHaystacks, debouncedSearch, selectedCategory, selectedType]);
 
   const aiAnalyzedCount = useMemo(
@@ -201,46 +240,60 @@ export const WebVaultPanel: React.FC<WebVaultPanelProps> = ({ liveStage, onNotif
     [items]
   );
 
+  const legacyItemIds = useMemo(
+    () =>
+      items
+        .filter((it) => !it.ai_analyzed || !it.site_positioning?.trim())
+        .map((it) => it.id),
+    [items]
+  );
+
+  const handleBatchUpgradeLegacy = async () => {
+    if (legacyItemIds.length === 0) return;
+    try {
+      const queued = await api.queueBatchReanalyze(legacyItemIds);
+      onNotify(`已将 ${queued} 条旧版/未识别网页送入后台队列，可自由操作或切换页面`);
+    } catch (err) {
+      onNotify(`提交批量补全失败：${String(err)}`);
+    }
+  };
+
+  const handleCancelJobs = async () => {
+    try {
+      await api.cancelWebBackgroundJobs();
+      setRunningJobIds([]);
+      onNotify("已停止剩余后台识别队列");
+    } catch (err) {
+      onNotify(`停止队列失败：${String(err)}`);
+    }
+  };
+
   const handleClip = async (e?: React.FormEvent) => {
     e?.preventDefault();
     const raw = urlInput.trim();
     if (!raw || clipping) return;
     setClipping(true);
     try {
-      const saved = await api.clipWebsite(raw, noteInput);
-      setItems((prev) => {
-        const rest = prev.filter((x) => x.id !== saved.id);
-        return [saved, ...rest];
-      });
+      await api.queueClipWebsite(raw, noteInput);
       setUrlInput("");
       setNoteInput("");
-      onNotify(
-        saved.ai_analyzed
-          ? `已收录并完成 AI 识别：${saved.title}（${saved.site_type} · ${saved.category}）`
-          : `已离线收录网页：${saved.title}（可稍后点击重新识别）`
-      );
+      onNotify("已加入后台识别队列，可继续收藏或自由切换页面");
     } catch (err) {
-      onNotify(`收录网页失败：${String(err)}`);
+      onNotify(`网址格式有误或入队失败：${String(err)}`);
     } finally {
       setClipping(false);
     }
   };
 
   const handleReanalyze = async (item: SavedWebsite) => {
-    if (reanalyzingId) return;
-    setReanalyzingId(item.id);
+    if (runningJobIds.includes(item.id)) return;
+    setRunningJobIds((prev) => (prev.includes(item.id) ? prev : [...prev, item.id]));
     try {
-      const updated = await api.reanalyzeWebsite(item.id);
-      setItems((prev) => prev.map((x) => (x.id === updated.id ? updated : x)));
-      onNotify(
-        updated.ai_analyzed
-          ? `已重新完成 AI 识别：${updated.title}`
-          : `网页正文已刷新，但本地 AI 暂不可用：${updated.ai_error || "请检查 Ollama"}`
-      );
+      await api.queueReanalyzeWebsite(item.id);
+      onNotify(`「${item.title}」已在后台重新探测与识别，无需等待`);
     } catch (err) {
-      onNotify(`重新识别失败：${String(err)}`);
-    } finally {
-      setReanalyzingId(null);
+      setRunningJobIds((prev) => prev.filter((x) => x !== item.id));
+      onNotify(`提交后台重识失败：${String(err)}`);
     }
   };
 
@@ -606,21 +659,40 @@ export const WebVaultPanel: React.FC<WebVaultPanelProps> = ({ liveStage, onNotif
           />
         </form>
 
-        {(clipping || reanalyzingId) && (
-          <div className="web-stage-banner">
-            <Sparkles size={14} color="var(--seal-red)" />
-            <span>{liveStage || "正在抓取网页内容并调用本地 Ollama 模型进行结构化识别..."}</span>
+        {(clipping || runningJobIds.length > 0) && (
+          <div className="web-stage-banner" style={{ justifyContent: "space-between" }}>
+            <div style={{ display: "flex", alignItems: "center", gap: 8, minWidth: 0 }}>
+              <Loader2 size={14} color="var(--seal-red)" className="spin-icon" />
+              <span>
+                {runningJobIds.length > 0
+                  ? `后台任务运行中（${runningJobIds.length} 项，可继续操作或自由切换页面）· ${
+                      liveStage || "正在抓取与 AI 深度识别..."
+                    }`
+                  : liveStage || "正在提交后台任务..."}
+              </span>
+            </div>
+            {runningJobIds.length > 0 && (
+              <button
+                type="button"
+                className="btn btn-ghost btn-sm"
+                style={{ flexShrink: 0, color: "var(--seal-red)" }}
+                onClick={handleCancelJobs}
+              >
+                停止队列
+              </button>
+            )}
           </div>
         )}
       </section>
 
       {/* Search & Filter Toolbar */}
       <div className="web-toolbar">
-        <div className="web-search-box">
+        <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
+        <div className="web-search-box" style={{ flex: 1, minWidth: 220 }}>
           <Search size={14} color="var(--ink-muted)" />
           <input
             className="web-search-input"
-            placeholder="搜索标题、域名、摘要、核心要点、标签或个人备注..."
+            placeholder="支持多关键词空格搜索（如：vpn 机场 / rust 工具）..."
             value={searchQuery}
             onChange={(e) => setSearchQuery(e.target.value)}
           />
@@ -633,6 +705,18 @@ export const WebVaultPanel: React.FC<WebVaultPanelProps> = ({ liveStage, onNotif
               <X size={13} />
             </button>
           )}
+        </div>
+        {legacyItemIds.length > 0 && (
+          <button
+            type="button"
+            className="btn btn-sm"
+            onClick={handleBatchUpgradeLegacy}
+            title="将所有尚未补全全站多维认知或离线保存的网页一键送入后台队列"
+          >
+            <Sparkles size={13} color="var(--seal-red)" />
+            <span>一键后台补全旧卡片 ({legacyItemIds.length})</span>
+          </button>
+        )}
         </div>
 
         <div className="web-filter-row">
@@ -684,7 +768,7 @@ export const WebVaultPanel: React.FC<WebVaultPanelProps> = ({ liveStage, onNotif
           {filteredItems.map((item) => {
             const isExpanded = !!expandedIds[item.id];
             const isEditing = editingId === item.id;
-            const isReanalyzing = reanalyzingId === item.id;
+            const isReanalyzing = runningJobIds.includes(item.id);
 
             return (
               <article key={item.id} className="card web-item-card">
@@ -759,15 +843,15 @@ export const WebVaultPanel: React.FC<WebVaultPanelProps> = ({ liveStage, onNotif
                     <button
                       className="btn btn-sm"
                       onClick={() => handleReanalyze(item)}
-                      disabled={!!reanalyzingId}
-                      title="重新探测全站页面并用本地 AI 深化认知"
+                      disabled={isReanalyzing}
+                      title="点击后立即转入后台重新探测与识别，可继续操作其他卡片或切换页面"
                     >
                       {isReanalyzing ? (
                         <Loader2 size={13} className="spin-icon" />
                       ) : (
                         <Sparkles size={13} />
                       )}
-                      <span>{isReanalyzing ? "识别中" : "重识"}</span>
+                      <span>{isReanalyzing ? "后台重识中" : "重识"}</span>
                     </button>
                     <button
                       className="btn btn-ghost btn-sm"

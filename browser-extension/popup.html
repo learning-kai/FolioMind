@@ -14,7 +14,7 @@
         <img src="icons/icon32.png" alt="FolioMind" class="brand-logo" />
         <div>
           <div class="brand-name">FolioMind 智匣</div>
-          <div class="brand-sub">网页智库助手</div>
+          <div class="brand-sub">网页智库助手 · <span id="extVersionText">v1.4.0</span></div>
         </div>
       </div>
       <button id="statusPill" class="status-pill checking" title="点击重新检测连接">
@@ -23,13 +23,25 @@
       </button>
     </header>
 
+    <!-- Extension Auto-Update Banner (shown when newer local extension files are detected) -->
+    <section id="updateBanner" class="offline-banner hidden" style="border-color: rgba(184,59,40,0.45); background: rgba(184,59,40,0.06);">
+      <div class="offline-title" id="updateBannerTitle">发现新版 FolioMind 浏览器插件</div>
+      <p class="offline-desc">
+        检测到桌面端插件目录已更新，点击下方按钮立即原地热更新，无需手动去扩展管理页刷新。
+      </p>
+      <button id="reloadExtBtn" class="btn-outline-sm">一键热更新插件</button>
+    </section>
+
     <!-- Offline Help Banner (shown only when desktop app is not running) -->
     <section id="offlineBanner" class="offline-banner hidden">
-      <div class="offline-title">请先打开 FolioMind 桌面软件</div>
+      <div class="offline-title">桌面端未启动 · 已开启离线暂存模式</div>
       <p class="offline-desc">
-        插件通过本机加密环回端口直连你电脑里的 FolioMind（零配置、不上传云端）。打开软件后点击右侧重试即可。
+        现在依然可以直接点击收藏，网页会先安全暂存在浏览器本地，等你下次打开 FolioMind 桌面软件时自动补传同步。
       </p>
-      <button id="retryBtn" class="btn-outline-sm">重新连接智匣</button>
+      <div style="display:flex; gap:8px; align-items:center;">
+        <button id="retryBtn" class="btn-outline-sm">重新连接智匣</button>
+        <span id="offlineQueueHint" class="chip chip-muted hidden"></span>
+      </div>
     </section>
 
     <!-- Navigation Tabs -->

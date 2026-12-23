@@ -90,8 +90,20 @@ export const api = {
       url,
       userNote: userNote?.trim() ? userNote.trim() : null,
     }),
+  queueClipWebsite: (url: string, userNote?: string) =>
+    invoke<string>("queue_clip_website_cmd", {
+      url,
+      userNote: userNote?.trim() ? userNote.trim() : null,
+    }),
   reanalyzeWebsite: (id: string) =>
     invoke<SavedWebsite>("reanalyze_website_cmd", { id }),
+  queueReanalyzeWebsite: (id: string) =>
+    invoke<void>("queue_reanalyze_website_cmd", { id }),
+  queueBatchReanalyze: (ids: string[]) =>
+    invoke<number>("queue_batch_reanalyze_cmd", { ids }),
+  cancelWebBackgroundJobs: () =>
+    invoke<number>("cancel_web_background_jobs_cmd"),
+  getWebBackgroundJobs: () => invoke<string[]>("get_web_background_jobs_cmd"),
   updateWebsite: (id: string, userNote: string, category: string, tags: string[]) =>
     invoke<SavedWebsite>("update_website_cmd", { id, userNote, category, tags }),
   deleteWebsite: (id: string) =>
@@ -173,6 +185,17 @@ export const api = {
 
   onWebClipped: (cb: (item: SavedWebsite) => void): Promise<UnlistenFn> =>
     listen<SavedWebsite>("foliomind://web-clipped", (e) => cb(e.payload)),
+
+  onWebJobs: (cb: (jobIds: string[]) => void): Promise<UnlistenFn> =>
+    listen<string[]>("foliomind://web-jobs", (e) => cb(e.payload)),
+
+  onWebJobDone: (
+    cb: (ev: { ok: boolean; kind: string; id: string; title: string; message: string }) => void
+  ): Promise<UnlistenFn> =>
+    listen<{ ok: boolean; kind: string; id: string; title: string; message: string }>(
+      "foliomind://web-job-done",
+      (e) => cb(e.payload)
+    ),
 
   onWebSyncStatus: (cb: (st: WebDavSyncStatus) => void): Promise<UnlistenFn> =>
     listen<WebDavSyncStatus>("foliomind://web-sync-status", (e) => cb(e.payload)),

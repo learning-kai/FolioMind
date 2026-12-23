@@ -119,6 +119,7 @@ async fn handle_connection(
         ("GET", "/api/health") => {
             let ai_model = state.config.read().await.brain_model.clone();
             let web_count = web_clipper::load_websites_arc().len();
+            let (ext_ver, ext_sig) = read_local_extension_meta();
             write_json(
                 &mut stream,
                 200,
@@ -129,6 +130,8 @@ async fn handle_connection(
                     "port": BRIDGE_PORT,
                     "web_count": web_count,
                     "ai_model": ai_model,
+                    "extension_version": ext_ver,
+                    "extension_build_sig": ext_sig,
                 }),
             )
             .await?;
@@ -268,6 +271,33 @@ async fn handle_connection(
     }
 
     Ok(())
+}
+
+/// Reads the latest on-disk `browser-extension/manifest.json` version and file signature
+/// so Edge/Chrome extensions automatically detect updates and hot-reload in place.
+fn read_local_extension_meta() -> (String, String) {
+    let Some(dir) = crate::resolve_browser_extension_dir() else {
+        return (env!("CARGO_PKG_VERSION").to_string(), String::new());
+    };
+    let manifest_path = dir.join("manifest.json");
+    let version = std::fs::read_to_string(&manifest_path)
+        .ok()
+        .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+        .and_then(|v| v.get("version").and_then(|s| s.as_str()).map(|s| s.to_string()))
+        .unwrap_or_else(|| env!("CARGO_PKG_VERSION").to_string());
+    let mut max_mtime: u64 = 0;
+    let mut total_size: u64 = 0;
+    for fname in ["manifest.json", "popup.js", "popup.html", "popup.css", "background.js"] {
+        if let Ok(meta) = std::fs::metadata(dir.join(fname)) {
+            total_size = total_size.wrapping_add(meta.len());
+            if let Ok(modified) = meta.modified() {
+                if let Ok(dur) = modified.duration_since(std::time::UNIX_EPOCH) {
+                    max_mtime = max_mtime.max(dur.as_secs());
+                }
+            }
+        }
+    }
+    (version, format!("{max_mtime}-{total_size}"))
 }
 
 /// Zero-allocation ASCII case-insensitive substring check; falls back to Unicode only when needed.

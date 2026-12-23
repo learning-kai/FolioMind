@@ -69,6 +69,7 @@ export default function App() {
   const [updateInfo, setUpdateInfo] = useState<UpdateCheckResult | null>(null);
   const [updateProgress, setUpdateProgress] = useState<UpdateProgressPayload | null>(null);
   const [liveStage, setLiveStage] = useState<string | null>(null);
+  const [bgWebJobs, setBgWebJobs] = useState<string[]>([]);
 
   // Self-learning Undo Modal state
   const [undoModalBatch, setUndoModalBatch] = useState<string | null | undefined>(undefined);
@@ -170,6 +171,10 @@ export default function App() {
     let unlistenUpdateAvail: (() => void) | undefined;
     let unlistenUpdateProg: (() => void) | undefined;
     let unlistenNav: (() => void) | undefined;
+    let unlistenWebJobs: (() => void) | undefined;
+    let unlistenWebJobDone: (() => void) | undefined;
+
+    api.getWebBackgroundJobs().then(setBgWebJobs).catch(() => {});
 
     api
       .onLiveEvent((ev) => {
@@ -226,6 +231,23 @@ export default function App() {
       });
 
     api
+      .onWebJobs((ids) => {
+        setBgWebJobs(ids);
+      })
+      .then((fn) => {
+        unlistenWebJobs = fn;
+      });
+
+    api
+      .onWebJobDone((ev) => {
+        setLiveStage(null);
+        notify(ev.message, ev.ok ? "success" : "error");
+      })
+      .then((fn) => {
+        unlistenWebJobDone = fn;
+      });
+
+    api
       .onFileDrop(
         () => setIsDragging(true),
         () => setIsDragging(false),
@@ -252,6 +274,8 @@ export default function App() {
       unlistenUpdateAvail?.();
       unlistenUpdateProg?.();
       unlistenNav?.();
+      unlistenWebJobs?.();
+      unlistenWebJobDone?.();
     };
   }, [notify, refreshAll]);
 
@@ -489,6 +513,60 @@ export default function App() {
               </button>
             </div>
           </div>
+        </div>
+      )}
+
+      {/* Cross-Tab Background Web Queue Capsule */}
+      {bgWebJobs.length > 0 && activeTab !== "web" && (
+        <div
+          style={{
+            position: "fixed",
+            right: 20,
+            bottom: 20,
+            zIndex: 900,
+            display: "flex",
+            alignItems: "center",
+            gap: 10,
+            padding: "8px 14px",
+            borderRadius: 999,
+            background: "var(--paper-card, #FAF7F2)",
+            border: "1px solid rgba(184, 59, 40, 0.3)",
+            boxShadow: "0 6px 20px rgba(44, 42, 38, 0.12)",
+            fontSize: 12,
+            color: "var(--ink-primary)",
+          }}
+        >
+          <span
+            style={{
+              width: 8,
+              height: 8,
+              borderRadius: "50%",
+              background: "var(--seal-red)",
+              display: "inline-block",
+            }}
+          />
+          <span style={{ fontWeight: 600 }}>
+            后台深度识别中 · 剩余 {bgWebJobs.length} 项
+          </span>
+          <button
+            className="btn btn-ghost btn-sm"
+            style={{ padding: "2px 8px", fontSize: 12 }}
+            onClick={() => setActiveTab("web")}
+          >
+            查看
+          </button>
+          <button
+            className="btn btn-ghost btn-sm"
+            style={{ padding: "2px 6px", fontSize: 12, color: "var(--seal-red)" }}
+            title="停止剩余后台任务"
+            onClick={() => {
+              api.cancelWebBackgroundJobs().catch(() => {});
+              setBgWebJobs([]);
+              notify("已停止剩余后台识别队列", "info");
+            }}
+          >
+            <X size={13} />
+          </button>
         </div>
       )}
 

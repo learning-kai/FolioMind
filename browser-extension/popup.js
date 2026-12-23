@@ -82,6 +82,28 @@ function domExtractFunction() {
     main_text = lines.join("\n").slice(0, 24000);
   }
 
+  const nav_items = [];
+  const seenNav = new Set();
+  document.querySelectorAll('nav a, header a, [role="navigation"] a, aside a').forEach((el) => {
+    if (nav_items.length >= 20) return;
+    const t = (el.innerText || el.textContent || "").replace(/\s+/g, " ").trim();
+    if (t.length >= 2 && t.length <= 24 && !seenNav.has(t)) {
+      seenNav.add(t);
+      nav_items.push(t);
+    }
+  });
+
+  const ui_signals = [];
+  const seenSig = new Set();
+  document.querySelectorAll('button, [role="button"], [class*="plan"], [class*="price"], [class*="card"] h2, [class*="card"] h3').forEach((el) => {
+    if (ui_signals.length >= 16) return;
+    const t = (el.innerText || "").replace(/\s+/g, " ").trim();
+    if (t.length >= 2 && t.length <= 36 && !seenSig.has(t)) {
+      seenSig.add(t);
+      ui_signals.push(t);
+    }
+  });
+
   const selected_text = (window.getSelection ? window.getSelection().toString() : "")
     .replace(/\s+/g, " ")
     .trim()
@@ -96,6 +118,8 @@ function domExtractFunction() {
     cover_image,
     favicon_url,
     headings,
+    nav_items,
+    ui_signals,
     main_text,
     selected_text,
   };
@@ -109,10 +133,67 @@ function safeDomain(url) {
   }
 }
 
+const OFFLINE_QUEUE_KEY = "offlineClipQueue";
+const EXT_SIG_KEY = "lastLoadedExtSig";
+let pendingRemoteSig = "";
+
+async function getOfflineQueue() {
+  try {
+    const data = await chrome.storage.local.get({ [OFFLINE_QUEUE_KEY]: [] });
+    return Array.isArray(data[OFFLINE_QUEUE_KEY]) ? data[OFFLINE_QUEUE_KEY] : [];
+  } catch (_) {
+    return [];
+  }
+}
+
+async function enqueueOfflineClip(payload) {
+  const list = await getOfflineQueue();
+  const filtered = list.filter((x) => x.url !== payload.url);
+  filtered.unshift({ ...payload, queued_at: Date.now() });
+  await chrome.storage.local.set({ [OFFLINE_QUEUE_KEY]: filtered.slice(0, 50) });
+  return filtered.length;
+}
+
+async function flushOfflineQueueInPopup() {
+  const list = await getOfflineQueue();
+  if (list.length === 0) return 0;
+  const remaining = [];
+  let synced = 0;
+  for (const item of list) {
+    try {
+      const res = await fetch(`${BRIDGE_BASE}/api/web/clip`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(item),
+      });
+      const d = await res.json();
+      if (res.ok && d.ok) synced += 1;
+      else remaining.push(item);
+    } catch (_) {
+      remaining.push(item);
+    }
+  }
+  await chrome.storage.local.set({ [OFFLINE_QUEUE_KEY]: remaining });
+  return synced;
+}
+
+async function refreshOfflineQueueBadge() {
+  const hint = $("offlineQueueHint");
+  if (!hint) return;
+  const list = await getOfflineQueue();
+  if (list.length > 0) {
+    hint.textContent = `待同步 ${list.length} 篇`;
+    hint.classList.remove("hidden");
+  } else {
+    hint.classList.add("hidden");
+  }
+}
+
 async function checkBridgeHealth() {
   const pill = $("statusPill");
   const text = $("statusText");
   const offlineBanner = $("offlineBanner");
+  const updateBanner = $("updateBanner");
 
   pill.className = "status-pill checking";
   text.textContent = "连接中...";
@@ -128,6 +209,41 @@ async function checkBridgeHealth() {
       pill.className = "status-pill online";
       text.textContent = `智匣已连接 · ${data.web_count ?? 0} 站`;
       offlineBanner.classList.add("hidden");
+
+      // Check if local browser-extension files on disk are newer than loaded extension
+      const localVer = chrome.runtime.getManifest().version || "";
+      const remoteVer = data.extension_version || "";
+      const remoteSig = data.extension_build_sig || "";
+      const stored = await chrome.storage.local.get({ [EXT_SIG_KEY]: "" });
+      const curSig = stored[EXT_SIG_KEY] || "";
+      if (!curSig && remoteSig) {
+        await chrome.storage.local.set({ [EXT_SIG_KEY]: remoteSig });
+      }
+      const isOutdated =
+        (remoteVer && localVer && remoteVer !== localVer) ||
+        (remoteSig && curSig && remoteSig !== curSig);
+      if (isOutdated && updateBanner) {
+        pendingRemoteSig = remoteSig;
+        const titleEl = $("updateBannerTitle");
+        if (titleEl) {
+          titleEl.textContent = remoteVer && remoteVer !== localVer
+            ? `发现新版插件 v${remoteVer}（当前 v${localVer}）`
+            : `检测到插件代码已更新（v${localVer}）`;
+        }
+        updateBanner.classList.remove("hidden");
+      } else if (updateBanner) {
+        updateBanner.classList.add("hidden");
+      }
+
+      // Auto-flush offline clips once desktop app is reachable
+      flushOfflineQueueInPopup().then((synced) => {
+        if (synced > 0) {
+          vaultCache = null;
+          prefetchVaultCache();
+          text.textContent = `智匣已连接 · 已补传 ${synced} 篇`;
+        }
+      });
+
       updateClipButtonState();
       return true;
     }
@@ -135,8 +251,9 @@ async function checkBridgeHealth() {
 
   bridgeOnline = false;
   pill.className = "status-pill offline";
-  text.textContent = "桌面端未启动";
+  text.textContent = "离线暂存模式";
   offlineBanner.classList.remove("hidden");
+  refreshOfflineQueueBadge();
   updateClipButtonState();
   return false;
 }
@@ -145,11 +262,13 @@ function updateClipButtonState() {
   const btn = $("clipBtn");
   const label = $("clipBtnText");
   const isHttp = currentTab && /^https?:\/\//i.test(currentTab.url || "");
-  btn.disabled = !bridgeOnline || !isHttp || isClipping;
+  btn.disabled = !isHttp || isClipping;
   if (isClipping) {
-    label.textContent = $("useAiToggle").checked
-      ? "正在 AI 提炼并写入网页智库..."
-      : "正在快速写入网页智库...";
+    label.textContent = bridgeOnline
+      ? ($("useAiToggle").checked ? "正在 AI 提炼并写入网页智库..." : "正在快速写入网页智库...")
+      : "正在离线暂存...";
+  } else if (!bridgeOnline) {
+    label.textContent = "离线暂存本页（桌面端启动后自动同步）";
   } else if (existingRecord) {
     label.textContent = "更新网页智库中的最新内容";
   } else {
@@ -235,7 +354,7 @@ async function initPopupParallel() {
 }
 
 async function handleClipCurrent() {
-  if (!bridgeOnline || !currentTab || isClipping) return;
+  if (!currentTab || isClipping) return;
   isClipping = true;
   $("resultCard").classList.add("hidden");
   updateClipButtonState();
@@ -258,6 +377,21 @@ async function handleClipCurrent() {
         user_note: userNote,
         use_ai: useAi,
       };
+
+  if (!bridgeOnline) {
+    try {
+      const qLen = await enqueueOfflineClip(payload);
+      $("resultCat").textContent = `离线暂存 · 待同步 ${qLen} 篇`;
+      $("resultSummary").textContent = "已安全暂存在浏览器本地，下次打开 FolioMind 桌面软件时会自动补传并完成 AI 深度识别。";
+      $("resultTags").innerHTML = "";
+      $("resultCard").classList.remove("hidden");
+      refreshOfflineQueueBadge();
+    } finally {
+      isClipping = false;
+      updateClipButtonState();
+    }
+    return;
+  }
 
   try {
     const res = await fetch(`${BRIDGE_BASE}/api/web/clip`, {
@@ -333,9 +467,9 @@ async function prefetchVaultCache() {
 
 function renderVaultItems(entries, query) {
   const container = $("vaultList");
-  const q = query.trim().toLowerCase();
-  const matched = q
-    ? entries.filter((e) => e.haystack.includes(q)).map((e) => e.item)
+  const tokens = query.trim().toLowerCase().split(/\s+/).filter(Boolean);
+  const matched = tokens.length > 0
+    ? entries.filter((e) => tokens.every((tk) => e.haystack.includes(tk))).map((e) => e.item)
     : entries.map((e) => e.item);
 
   if (matched.length === 0) {
@@ -540,6 +674,10 @@ function setupTabs() {
 
 document.addEventListener("DOMContentLoaded", async () => {
   setupTabs();
+  const verEl = $("extVersionText");
+  if (verEl) {
+    verEl.textContent = `v${chrome.runtime.getManifest().version || "1.4.0"}`;
+  }
 
   $("useAiToggle").addEventListener("change", (e) => {
     chrome.storage.local.set({ useAi: e.target.checked });
@@ -547,6 +685,15 @@ document.addEventListener("DOMContentLoaded", async () => {
 
   $("statusPill").addEventListener("click", checkBridgeHealth);
   $("retryBtn").addEventListener("click", initPopupParallel);
+  const reloadBtn = $("reloadExtBtn");
+  if (reloadBtn) {
+    reloadBtn.addEventListener("click", async () => {
+      if (pendingRemoteSig) {
+        await chrome.storage.local.set({ [EXT_SIG_KEY]: pendingRemoteSig });
+      }
+      chrome.runtime.reload();
+    });
+  }
   $("clipBtn").addEventListener("click", handleClipCurrent);
   $("openAppBtn").addEventListener("click", () => {
     fetch(`${BRIDGE_BASE}/api/open-app`, { method: "POST" }).catch(() => {});

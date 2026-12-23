@@ -358,6 +358,274 @@ async fn clip_website_cmd(
     Ok(saved)
 }
 
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static WEB_JOB_CANCEL_GEN: AtomicU64 = AtomicU64::new(0);
+
+fn web_job_semaphore() -> &'static Arc<tokio::sync::Semaphore> {
+    static SEM: std::sync::OnceLock<Arc<tokio::sync::Semaphore>> = std::sync::OnceLock::new();
+    SEM.get_or_init(|| Arc::new(tokio::sync::Semaphore::new(2)))
+}
+
+fn web_active_jobs() -> &'static std::sync::RwLock<Vec<String>> {
+    static JOBS: std::sync::OnceLock<std::sync::RwLock<Vec<String>>> = std::sync::OnceLock::new();
+    JOBS.get_or_init(|| std::sync::RwLock::new(Vec::new()))
+}
+
+fn emit_web_jobs(app: &AppHandle) {
+    let snapshot = web_active_jobs()
+        .read()
+        .map(|g| g.clone())
+        .unwrap_or_default();
+    let _ = app.emit("foliomind://web-jobs", snapshot);
+}
+
+#[tauri::command]
+async fn get_web_background_jobs_cmd() -> Vec<String> {
+    web_active_jobs()
+        .read()
+        .map(|g| g.clone())
+        .unwrap_or_default()
+}
+
+#[tauri::command]
+async fn cancel_web_background_jobs_cmd(app: AppHandle) -> usize {
+    WEB_JOB_CANCEL_GEN.fetch_add(1, Ordering::SeqCst);
+    let cleared = if let Ok(mut g) = web_active_jobs().write() {
+        let n = g.len();
+        g.clear();
+        n
+    } else {
+        0
+    };
+    emit_web_jobs(&app);
+    cleared
+}
+
+/// Batch-enqueues multiple website IDs for background reanalysis (supports one-click cancel).
+#[tauri::command]
+async fn queue_batch_reanalyze_cmd(
+    app: AppHandle,
+    ids: Vec<String>,
+    state: State<'_, Arc<SharedState>>,
+) -> Result<usize, String> {
+    let cfg = state.config.read().await.clone();
+    let my_cancel_gen = WEB_JOB_CANCEL_GEN.load(Ordering::SeqCst);
+    let mut queued = 0usize;
+
+    for id in ids {
+        let should_queue = if let Ok(mut g) = web_active_jobs().write() {
+            if g.contains(&id) {
+                false
+            } else {
+                g.push(id.clone());
+                true
+            }
+        } else {
+            false
+        };
+        if !should_queue {
+            continue;
+        }
+        queued += 1;
+        let app_bg = app.clone();
+        let cfg_bg = cfg.clone();
+        let id_bg = id.clone();
+        tauri::async_runtime::spawn(async move {
+            let _permit = web_job_semaphore().acquire().await;
+            if WEB_JOB_CANCEL_GEN.load(Ordering::SeqCst) != my_cancel_gen {
+                return;
+            }
+            let app_stage = app_bg.clone();
+            let res = web_clipper::reanalyze_website(&cfg_bg, &id_bg, move |stage| {
+                let _ = app_stage.emit(
+                    "foliomind://event",
+                    models::LiveEventPayload {
+                        kind: "stage".to_string(),
+                        message: stage.to_string(),
+                        timestamp: chrono::Local::now().format("%H:%M:%S").to_string(),
+                    },
+                );
+            })
+            .await;
+
+            if let Ok(mut g) = web_active_jobs().write() {
+                g.retain(|k| k != &id_bg);
+            }
+            emit_web_jobs(&app_bg);
+
+            if let Ok(updated) = res {
+                let _ = app_bg.emit("foliomind://web-clipped", updated.clone());
+                webdav_sync::trigger_background_sync(app_bg.clone(), cfg_bg);
+            }
+        });
+    }
+    emit_web_jobs(&app);
+    Ok(queued)
+}
+
+/// Two-phase non-blocking clip: persists & emits an instant placeholder card in <10ms,
+/// then upgrades it in-place once full HTML probing + local AI finishes in the background.
+#[tauri::command]
+async fn queue_clip_website_cmd(
+    app: AppHandle,
+    url: String,
+    user_note: Option<String>,
+    state: State<'_, Arc<SharedState>>,
+) -> Result<String, String> {
+    let norm = web_clipper::normalize_url(&url).map_err(|e| e.to_string())?;
+    let note = user_note.unwrap_or_default();
+    let placeholder = web_clipper::upsert_placeholder_website(&norm, &note)
+        .map_err(|e| e.to_string())?;
+    let job_key = placeholder.id.clone();
+    let _ = app.emit("foliomind://web-clipped", placeholder);
+
+    if let Ok(mut g) = web_active_jobs().write() {
+        if g.contains(&job_key) {
+            return Ok(job_key);
+        }
+        g.push(job_key.clone());
+    }
+    emit_web_jobs(&app);
+
+    let cfg = state.config.read().await.clone();
+    let app_bg = app.clone();
+    let job_key_bg = job_key.clone();
+
+    tauri::async_runtime::spawn(async move {
+        let _permit = web_job_semaphore().acquire().await;
+        let app_stage = app_bg.clone();
+        let res = web_clipper::clip_and_save_website(&cfg, &norm, &note, move |stage| {
+            let _ = app_stage.emit(
+                "foliomind://event",
+                models::LiveEventPayload {
+                    kind: "stage".to_string(),
+                    message: stage.to_string(),
+                    timestamp: chrono::Local::now().format("%H:%M:%S").to_string(),
+                },
+            );
+        })
+        .await;
+
+        if let Ok(mut g) = web_active_jobs().write() {
+            g.retain(|k| k != &job_key_bg);
+        }
+        emit_web_jobs(&app_bg);
+
+        match res {
+            Ok(saved) => {
+                let _ = app_bg.emit("foliomind://web-clipped", saved.clone());
+                let _ = app_bg.emit(
+                    "foliomind://web-job-done",
+                    serde_json::json!({
+                        "ok": true,
+                        "kind": "clip",
+                        "id": saved.id,
+                        "title": saved.title,
+                        "message": if saved.ai_analyzed {
+                            format!("后台已收录并识别：{}（{} · {}）", saved.title, saved.site_type, saved.category)
+                        } else {
+                            format!("后台已离线收录：{}", saved.title)
+                        }
+                    }),
+                );
+                webdav_sync::trigger_background_sync(app_bg, cfg);
+            }
+            Err(e) => {
+                let _ = app_bg.emit(
+                    "foliomind://web-job-done",
+                    serde_json::json!({
+                        "ok": false,
+                        "kind": "clip",
+                        "id": job_key_bg,
+                        "title": norm,
+                        "message": format!("后台收录失败（{}）：{}", norm, e)
+                    }),
+                );
+            }
+        }
+    });
+
+    Ok(job_key)
+}
+
+/// Non-blocking fire-and-forget reanalysis: lets users rapid-fire click「重识」on multiple sites
+/// and switch tabs freely while Rust processes them in the background.
+#[tauri::command]
+async fn queue_reanalyze_website_cmd(
+    app: AppHandle,
+    id: String,
+    state: State<'_, Arc<SharedState>>,
+) -> Result<(), String> {
+    if let Ok(mut g) = web_active_jobs().write() {
+        if g.contains(&id) {
+            return Ok(());
+        }
+        g.push(id.clone());
+    }
+    emit_web_jobs(&app);
+
+    let cfg = state.config.read().await.clone();
+    let app_bg = app.clone();
+    let id_bg = id.clone();
+
+    tauri::async_runtime::spawn(async move {
+        let _permit = web_job_semaphore().acquire().await;
+        let app_stage = app_bg.clone();
+        let res = web_clipper::reanalyze_website(&cfg, &id_bg, move |stage| {
+            let _ = app_stage.emit(
+                "foliomind://event",
+                models::LiveEventPayload {
+                    kind: "stage".to_string(),
+                    message: stage.to_string(),
+                    timestamp: chrono::Local::now().format("%H:%M:%S").to_string(),
+                },
+            );
+        })
+        .await;
+
+        if let Ok(mut g) = web_active_jobs().write() {
+            g.retain(|k| k != &id_bg);
+        }
+        emit_web_jobs(&app_bg);
+
+        match res {
+            Ok(updated) => {
+                let _ = app_bg.emit("foliomind://web-clipped", updated.clone());
+                let _ = app_bg.emit(
+                    "foliomind://web-job-done",
+                    serde_json::json!({
+                        "ok": true,
+                        "kind": "reanalyze",
+                        "id": updated.id,
+                        "title": updated.title,
+                        "message": if updated.ai_analyzed {
+                            format!("后台重识完成：{}（{} · {}）", updated.title, updated.site_type, updated.category)
+                        } else {
+                            format!("后台已刷新正文，但本地 AI 暂不可用：{}", updated.title)
+                        }
+                    }),
+                );
+                webdav_sync::trigger_background_sync(app_bg, cfg);
+            }
+            Err(e) => {
+                let _ = app_bg.emit(
+                    "foliomind://web-job-done",
+                    serde_json::json!({
+                        "ok": false,
+                        "kind": "reanalyze",
+                        "id": id_bg,
+                        "title": id_bg,
+                        "message": format!("后台重识失败：{}", e)
+                    }),
+                );
+            }
+        }
+    });
+
+    Ok(())
+}
+
 #[tauri::command]
 async fn reanalyze_website_cmd(
     app: AppHandle,
@@ -583,7 +851,7 @@ async fn index_vault_briefs_cmd(
     Ok(res)
 }
 
-fn resolve_browser_extension_dir() -> Option<std::path::PathBuf> {
+pub(crate) fn resolve_browser_extension_dir() -> Option<std::path::PathBuf> {
     if let Ok(exe) = std::env::current_exe() {
         let mut cur = exe.parent().map(|p| p.to_path_buf());
         for _ in 0..5 {
@@ -835,7 +1103,12 @@ pub fn run(start_minimized: bool) {
             skip_update_version_cmd,
             list_saved_websites_cmd,
             clip_website_cmd,
+            queue_clip_website_cmd,
             reanalyze_website_cmd,
+            queue_reanalyze_website_cmd,
+            queue_batch_reanalyze_cmd,
+            cancel_web_background_jobs_cmd,
+            get_web_background_jobs_cmd,
             update_website_cmd,
             delete_website_cmd,
             smart_find_files_cmd,

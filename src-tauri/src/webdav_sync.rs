@@ -391,7 +391,22 @@ pub async fn sync_web_vault(cfg: &AppConfig, app: Option<&AppHandle>) -> Result<
         let _ = h.emit("foliomind://web-sync-status", syncing_st);
     }
 
-    let result = do_sync_inner(cfg, app).await;
+    // Retry transient network / 429 / 5xx errors with exponential backoff (2s, 5s); never retry 401/403
+    let mut result = do_sync_inner(cfg, app).await;
+    for delay_secs in [2u64, 5u64] {
+        let should_retry = match &result {
+            Err(e) => {
+                let s = e.to_string();
+                !s.contains("401") && !s.contains("403") && !s.contains("409")
+            }
+            Ok(_) => false,
+        };
+        if !should_retry {
+            break;
+        }
+        tokio::time::sleep(Duration::from_secs(delay_secs)).await;
+        result = do_sync_inner(cfg, app).await;
+    }
     match result {
         Ok(st) => {
             set_status(st.clone());

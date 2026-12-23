@@ -26,13 +26,106 @@ function setupContextMenus() {
   });
 }
 
+const OFFLINE_QUEUE_KEY = "offlineClipQueue";
+const EXT_SIG_KEY = "lastLoadedExtSig";
+const EXT_RELOAD_GUARD_KEY = "lastAutoReloadedSig";
+
+async function enqueueOfflineClip(payload) {
+  try {
+    const data = await chrome.storage.local.get({ [OFFLINE_QUEUE_KEY]: [] });
+    const list = Array.isArray(data[OFFLINE_QUEUE_KEY]) ? data[OFFLINE_QUEUE_KEY] : [];
+    const filtered = list.filter((x) => x.url !== payload.url);
+    filtered.unshift({ ...payload, queued_at: Date.now() });
+    await chrome.storage.local.set({ [OFFLINE_QUEUE_KEY]: filtered.slice(0, 50) });
+    return filtered.length;
+  } catch (_) {
+    return 0;
+  }
+}
+
+async function flushOfflineQueue() {
+  try {
+    const data = await chrome.storage.local.get({ [OFFLINE_QUEUE_KEY]: [] });
+    const list = Array.isArray(data[OFFLINE_QUEUE_KEY]) ? data[OFFLINE_QUEUE_KEY] : [];
+    if (list.length === 0) return 0;
+    const remaining = [];
+    let synced = 0;
+    for (const item of list) {
+      try {
+        await sendClipToDesktop(item);
+        synced += 1;
+      } catch (_) {
+        remaining.push(item);
+      }
+    }
+    await chrome.storage.local.set({ [OFFLINE_QUEUE_KEY]: remaining });
+    if (synced > 0) {
+      setBadge("✓", "#2E7D4F", 3500);
+      notify("离线暂存已自动同步", `已将 ${synced} 篇离线收藏自动写入 FolioMind 网页智库。`);
+    }
+    return synced;
+  } catch (_) {
+    return 0;
+  }
+}
+
+async function checkDesktopHealthAndAutoUpdate() {
+  try {
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), 1400);
+    const res = await fetch(`${BRIDGE_BASE}/api/health`, { signal: ctrl.signal });
+    clearTimeout(timer);
+    if (!res.ok) return;
+    const data = await res.json();
+    if (!data || !data.ok) return;
+
+    // 1. Flush any offline-queued clips now that desktop app is online
+    await flushOfflineQueue();
+
+    // 2. Auto-detect extension disk updates & hot-reload unpacked extension in place
+    const localVer = chrome.runtime.getManifest().version || "";
+    const remoteVer = data.extension_version || "";
+    const remoteSig = data.extension_build_sig || "";
+    const stored = await chrome.storage.local.get({
+      [EXT_SIG_KEY]: "",
+      [EXT_RELOAD_GUARD_KEY]: "",
+    });
+    const curSig = stored[EXT_SIG_KEY] || "";
+    if (!curSig && remoteSig) {
+      await chrome.storage.local.set({ [EXT_SIG_KEY]: remoteSig });
+      if (remoteVer && remoteVer !== localVer && stored[EXT_RELOAD_GUARD_KEY] !== `${remoteVer}:${remoteSig}`) {
+        await chrome.storage.local.set({ [EXT_RELOAD_GUARD_KEY]: `${remoteVer}:${remoteSig}` });
+        chrome.runtime.reload();
+      }
+      return;
+    }
+    const sigChanged = remoteSig && curSig && remoteSig !== curSig;
+    const verChanged = remoteVer && localVer && remoteVer !== localVer;
+    const guardToken = `${remoteVer}:${remoteSig}`;
+    if ((verChanged || sigChanged) && stored[EXT_RELOAD_GUARD_KEY] !== guardToken) {
+      await chrome.storage.local.set({
+        [EXT_SIG_KEY]: remoteSig,
+        [EXT_RELOAD_GUARD_KEY]: guardToken,
+      });
+      chrome.runtime.reload();
+    }
+  } catch (_) {}
+}
+
 chrome.runtime.onInstalled.addListener(() => {
   setupContextMenus();
+  checkDesktopHealthAndAutoUpdate();
 });
 
 chrome.runtime.onStartup.addListener(() => {
   setupContextMenus();
+  checkDesktopHealthAndAutoUpdate();
 });
+
+// Periodically check for desktop reconnection & extension updates while worker is active
+setInterval(() => {
+  checkDesktopHealthAndAutoUpdate();
+}, 180_000);
 
 function setBadge(text, color, clearAfterMs = 0) {
   chrome.action.setBadgeText({ text });
@@ -126,6 +219,28 @@ function domExtractFunction() {
     main_text = lines.join("\n").slice(0, 24000);
   }
 
+  const nav_items = [];
+  const seenNav = new Set();
+  document.querySelectorAll('nav a, header a, [role="navigation"] a, aside a').forEach((el) => {
+    if (nav_items.length >= 20) return;
+    const t = (el.innerText || el.textContent || "").replace(/\s+/g, " ").trim();
+    if (t.length >= 2 && t.length <= 24 && !seenNav.has(t)) {
+      seenNav.add(t);
+      nav_items.push(t);
+    }
+  });
+
+  const ui_signals = [];
+  const seenSig = new Set();
+  document.querySelectorAll('button, [role="button"], [class*="plan"], [class*="price"], [class*="card"] h2, [class*="card"] h3').forEach((el) => {
+    if (ui_signals.length >= 16) return;
+    const t = (el.innerText || "").replace(/\s+/g, " ").trim();
+    if (t.length >= 2 && t.length <= 36 && !seenSig.has(t)) {
+      seenSig.add(t);
+      ui_signals.push(t);
+    }
+  });
+
   const selected_text = (window.getSelection ? window.getSelection().toString() : "")
     .replace(/\s+/g, " ")
     .trim()
@@ -140,6 +255,8 @@ function domExtractFunction() {
     cover_image,
     favicon_url,
     headings,
+    nav_items,
+    ui_signals,
     main_text,
     selected_text,
   };
@@ -224,14 +341,16 @@ async function quickClipTab(tab, overrideSelection = "", overrideUrl = "") {
       `${item.title}\n${item.summary ? item.summary.slice(0, 72) : item.domain}`
     );
   } catch (err) {
-    setBadge("!", "#C62828", 4000);
     const msg = String(err || "");
     if (msg.includes("Failed to fetch")) {
+      const qLen = await enqueueOfflineClip(payload);
+      setBadge("存", "#A27B38", 4000);
       notify(
-        "请先打开 FolioMind 桌面软件",
-        "未连接到本机 FolioMind（智匣），打开桌面软件后再试即可一键入库。"
+        "已离线暂存到浏览器队列",
+        `桌面端当前未启动，已暂存（共 ${qLen} 篇），下次打开 FolioMind 将自动同步入库。`
       );
     } else {
+      setBadge("!", "#C62828", 4000);
       notify("收藏到网页智库失败", msg.slice(0, 120));
     }
   }
