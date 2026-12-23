@@ -1,0 +1,369 @@
+import React, { useEffect, useState } from "react";
+import {
+  CheckCircle2,
+  Cpu,
+  FolderSearch,
+  Power,
+  RefreshCw,
+  Save,
+  Send,
+  XCircle,
+} from "lucide-react";
+import type { AppConfig, OllamaStatus, WatcherRuntimeStatus } from "../types";
+import { api } from "../lib/api";
+
+interface SettingsPanelProps {
+  config: AppConfig;
+  runtime: WatcherRuntimeStatus | null;
+  onSaveConfig: (cfg: AppConfig) => Promise<void>;
+  onRefreshRuntime: () => void;
+  onNotify: (msg: string) => void;
+}
+
+export const SettingsPanel: React.FC<SettingsPanelProps> = ({
+  config,
+  runtime,
+  onSaveConfig,
+  onRefreshRuntime,
+  onNotify,
+}) => {
+  const [draft, setDraft] = useState<AppConfig>(config);
+  const [ollama, setOllama] = useState<OllamaStatus | null>(null);
+  const [checking, setChecking] = useState(false);
+  const [saving, setSaving] = useState(false);
+
+  useEffect(() => {
+    setDraft(config);
+  }, [config]);
+
+  const probeOllama = async (url?: string) => {
+    setChecking(true);
+    try {
+      const res = await api.checkOllama(url ?? draft.ollama_url);
+      setOllama(res);
+    } finally {
+      setChecking(false);
+    }
+  };
+
+  useEffect(() => {
+    probeOllama(config.ollama_url);
+  }, []);
+
+  const pickDir = async (field: keyof AppConfig) => {
+    const picked = await api.pickDirectory(String(draft[field] || ""));
+    if (picked) {
+      setDraft((prev) => ({ ...prev, [field]: picked }));
+    }
+  };
+
+  const handleSave = async () => {
+    setSaving(true);
+    try {
+      await onSaveConfig(draft);
+      onNotify("全部配置已保存至本机 %APPDATA%\\FolioMind\\config.json");
+    } catch (e) {
+      onNotify(`保存失败：${String(e)}`);
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleAutostart = async () => {
+    try {
+      const next = !(runtime?.autostart_enabled ?? false);
+      const res = await api.setAutostart(next);
+      onRefreshRuntime();
+      onNotify(res ? "已开启 Windows 开机静默自启（托盘常驻）" : "已关闭开机自启");
+    } catch (e) {
+      onNotify(`修改开机自启失败：${String(e)}`);
+    }
+  };
+
+  const handleInstallSendTo = async () => {
+    try {
+      const p = await api.installSendTo();
+      onNotify(`已安装右键「发送到 → FolioMind 智能整理」：${p}`);
+    } catch (e) {
+      onNotify(`安装失败：${String(e)}`);
+    }
+  };
+
+  const pathFields: { key: keyof AppConfig; label: string; hint: string }[] = [
+    { key: "inbox_dir", label: "📥 智能整理收件箱目录", hint: "平时拖入待整理文件/文件夹的入口" },
+    { key: "sync_root", label: "☁️ 云同步文档总库根目录", hint: "存放学习、工作、证书、日常文档（如百度同步盘/OneDrive）" },
+    { key: "projects_root", label: "💻 本地代码与项目总库", hint: "存放 Git 仓库、脚本、插件与源码包（绝不上云）" },
+    { key: "obsidian_vault", label: "🗺️ Obsidian 知识库目录", hint: "自动生成全景文件图谱、白板与 AI 整理动态流" },
+    { key: "wechat_files_dir", label: "💬 微信接收文件目录（可选）", hint: "仅安全复制新收文档，绝不移动或删除微信原文件" },
+    { key: "screenshots_dir", label: "🖼️ 截图自动分类目录", hint: "仅监听根目录新截图，自动识图重命名归档" },
+    { key: "ocr_output_dir", label: "📄 扫描件 OCR 输出目录", hint: "无文字扫描 PDF 的本地 WinRT 中文全文索引输出位置" },
+  ];
+
+  return (
+    <div>
+      <header className="page-header">
+        <div>
+          <div className="page-kicker">Local Engine & Windows Integration</div>
+          <h1 className="page-title">引擎配置与系统集成</h1>
+        </div>
+        <div className="page-actions">
+          <button className="btn btn-primary" onClick={handleSave} disabled={saving}>
+            <Save size={15} />
+            <span>{saving ? "保存中..." : "保存全部配置"}</span>
+          </button>
+        </div>
+      </header>
+
+      <div className="grid-2" style={{ marginBottom: 18 }}>
+        {/* Ollama Local Brain Card */}
+        <section className="card">
+          <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", marginBottom: 14 }}>
+            <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+              <Cpu size={17} color="var(--seal-red)" />
+              <h2 className="font-serif" style={{ fontSize: 18 }}>
+                本地 Ollama 大脑配置
+              </h2>
+            </div>
+            <button className="btn btn-sm" onClick={() => probeOllama()} disabled={checking}>
+              <RefreshCw size={12} />
+              <span>{checking ? "检测中..." : "检测连接"}</span>
+            </button>
+          </div>
+
+          {ollama && (
+            <div
+              style={{
+                display: "flex",
+                alignItems: "center",
+                gap: 8,
+                padding: "8px 11px",
+                borderRadius: 8,
+                marginBottom: 14,
+                fontSize: 12.5,
+                background: ollama.reachable ? "var(--sage-soft)" : "var(--seal-red-soft)",
+                color: ollama.reachable ? "var(--sage)" : "var(--seal-red)",
+              }}
+            >
+              {ollama.reachable ? <CheckCircle2 size={15} /> : <XCircle size={15} />}
+              <span>
+                {ollama.reachable
+                  ? `Ollama 在线 · 已发现 ${ollama.models.length} 个本地模型`
+                  : `无法连接 Ollama：${ollama.error}`}
+              </span>
+            </div>
+          )}
+
+          <div className="form-group">
+            <label className="form-label">Ollama API 地址</label>
+            <input
+              className="text-input font-mono"
+              value={draft.ollama_url}
+              onChange={(e) => setDraft({ ...draft, ollama_url: e.target.value })}
+            />
+          </div>
+
+          <div className="form-group">
+            <label className="form-label">🧠 深度推理主模型（Stage 2/3）</label>
+            {ollama?.models?.length ? (
+              <select
+                className="select-input font-mono"
+                value={draft.brain_model}
+                onChange={(e) => setDraft({ ...draft, brain_model: e.target.value })}
+              >
+                {!ollama.models.includes(draft.brain_model) && (
+                  <option value={draft.brain_model}>{draft.brain_model}</option>
+                )}
+                {ollama.models.map((m) => (
+                  <option key={m} value={m}>
+                    {m}
+                  </option>
+                ))}
+              </select>
+            ) : (
+              <input
+                className="text-input font-mono"
+                value={draft.brain_model}
+                onChange={(e) => setDraft({ ...draft, brain_model: e.target.value })}
+              />
+            )}
+          </div>
+
+          <div className="form-group">
+            <label className="form-label">👁️ 视觉识图模型（Stage 1 · keep_alive=0 秒放显存）</label>
+            {ollama?.models?.length ? (
+              <select
+                className="select-input font-mono"
+                value={draft.vision_model}
+                onChange={(e) => setDraft({ ...draft, vision_model: e.target.value })}
+              >
+                {!ollama.models.includes(draft.vision_model) && (
+                  <option value={draft.vision_model}>{draft.vision_model}</option>
+                )}
+                {ollama.models.map((m) => (
+                  <option key={m} value={m}>
+                    {m}
+                  </option>
+                ))}
+              </select>
+            ) : (
+              <input
+                className="text-input font-mono"
+                value={draft.vision_model}
+                onChange={(e) => setDraft({ ...draft, vision_model: e.target.value })}
+              />
+            )}
+          </div>
+
+          <div className="grid-2">
+            <div className="form-group">
+              <label className="form-label">上下文长度 (num_ctx)</label>
+              <input
+                type="number"
+                className="text-input font-mono"
+                value={draft.num_ctx}
+                onChange={(e) =>
+                  setDraft({ ...draft, num_ctx: Number(e.target.value) || 12288 })
+                }
+              />
+            </div>
+            <div className="form-group">
+              <label className="form-label">低置信度兜底阈值</label>
+              <input
+                type="number"
+                step="0.05"
+                min="0.1"
+                max="0.95"
+                className="text-input font-mono"
+                value={draft.confidence_threshold}
+                onChange={(e) =>
+                  setDraft({
+                    ...draft,
+                    confidence_threshold: Number(e.target.value) || 0.6,
+                  })
+                }
+              />
+            </div>
+          </div>
+        </section>
+
+        {/* Windows Native Integration Card */}
+        <section className="card">
+          <h2 className="font-serif" style={{ fontSize: 18, marginBottom: 14 }}>
+            Windows 原生集成与行为偏好
+          </h2>
+
+          <div className="switch-row">
+            <div>
+              <div style={{ fontWeight: 600, fontSize: 13 }}>开机静默自启（托盘常驻）</div>
+              <div className="form-hint">登录 Windows 时自动最小化到托盘，无黑框</div>
+            </div>
+            <button
+              className={`btn btn-sm ${runtime?.autostart_enabled ? "btn-primary" : ""}`}
+              onClick={handleAutostart}
+            >
+              <Power size={13} />
+              <span>{runtime?.autostart_enabled ? "已开启" : "开启自启"}</span>
+            </button>
+          </div>
+
+          <div className="switch-row">
+            <div>
+              <div style={{ fontWeight: 600, fontSize: 13 }}>右键菜单「发送到 → FolioMind」</div>
+              <div className="form-hint">在任意文件夹右键直接投递（纯 Rust &lt;20ms 无窗派发）</div>
+            </div>
+            <button className="btn btn-sm" onClick={handleInstallSendTo}>
+              <Send size={13} />
+              <span>一键安装</span>
+            </button>
+          </div>
+
+          <div className="switch-row">
+            <div>
+              <div style={{ fontWeight: 600, fontSize: 13 }}>Stage 3 暖缓存复核自审</div>
+              <div className="form-hint">新建目录或置信度低于 85% 时自动二次红线复核</div>
+            </div>
+            <input
+              type="checkbox"
+              checked={draft.enable_self_critic}
+              onChange={(e) => setDraft({ ...draft, enable_self_critic: e.target.checked })}
+            />
+          </div>
+
+          <div className="switch-row">
+            <div>
+              <div style={{ fontWeight: 600, fontSize: 13 }}>Windows 11 原生 Toast 弹窗通知</div>
+              <div className="form-hint">开始思考与整理完成时在右下角提示归档结果</div>
+            </div>
+            <input
+              type="checkbox"
+              checked={draft.enable_toast_notifications}
+              onChange={(e) =>
+                setDraft({ ...draft, enable_toast_notifications: e.target.checked })
+              }
+            />
+          </div>
+
+          <div className="switch-row">
+            <div>
+              <div style={{ fontWeight: 600, fontSize: 13 }}>点击关闭按钮时最小化到系统托盘</div>
+              <div className="form-hint">保持 5 合 1 后台守护不中断</div>
+            </div>
+            <input
+              type="checkbox"
+              checked={draft.minimize_to_tray}
+              onChange={(e) => setDraft({ ...draft, minimize_to_tray: e.target.checked })}
+            />
+          </div>
+
+          <div className="grid-2" style={{ marginTop: 12 }}>
+            <div className="form-group">
+              <label className="form-label">主学习/工作子目录名</label>
+              <input
+                className="text-input"
+                value={draft.university_subdir}
+                onChange={(e) => setDraft({ ...draft, university_subdir: e.target.value })}
+              />
+            </div>
+            <div className="form-group">
+              <label className="form-label">日常与生活子目录名</label>
+              <input
+                className="text-input"
+                value={draft.daily_subdir}
+                onChange={(e) => setDraft({ ...draft, daily_subdir: e.target.value })}
+              />
+            </div>
+          </div>
+        </section>
+      </div>
+
+      {/* Path Settings */}
+      <section className="card">
+        <h2 className="font-serif" style={{ fontSize: 18, marginBottom: 14 }}>
+          双总库与外围目录路径（仅保存在本机，不写入代码仓库）
+        </h2>
+        <div className="grid-2">
+          {pathFields.map((f) => (
+            <div key={f.key} className="form-group">
+              <label className="form-label">{f.label}</label>
+              <div className="input-row">
+                <input
+                  className="text-input font-mono"
+                  value={String(draft[f.key] || "")}
+                  onChange={(e) => setDraft({ ...draft, [f.key]: e.target.value })}
+                />
+                <button
+                  className="btn btn-sm"
+                  onClick={() => pickDir(f.key)}
+                  title="浏览选择文件夹"
+                >
+                  <FolderSearch size={14} />
+                </button>
+              </div>
+              <div className="form-hint">{f.hint}</div>
+            </div>
+          ))}
+        </div>
+      </section>
+    </div>
+  );
+};

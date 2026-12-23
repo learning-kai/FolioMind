@@ -1,0 +1,20 @@
+# Rust / Tauri build artifacts
+/src-tauri/target/
+/src-tauri/gen/
+
+# Frontend build & dependencies
+/node_modules/
+/dist/
+/.vite/
+
+# Local user configs, secrets, databases, and logs (NEVER commit personal data!)
+*.local.json
+config.json
+rules.local.md
+*.pid
+*.log
+*.jsonl
+*.env
+.env*
+.DS_Store
+Thumbs.db
