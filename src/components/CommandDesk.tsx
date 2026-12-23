@@ -3,16 +3,21 @@ import {
   Brain,
   Cloud,
   Code2,
+  Compass,
+  Database,
   FolderOpen,
+  Globe,
   Inbox,
   RefreshCw,
   RotateCcw,
+  Search,
   Sparkles,
   Upload,
 } from "lucide-react";
 import type {
   AppConfig,
   MoveRecord,
+  NavTab,
   PillarStats,
   WatcherRuntimeStatus,
 } from "../types";
@@ -27,7 +32,9 @@ interface CommandDeskProps {
   onRefresh: () => void;
   onUpdateConfig: (cfg: AppConfig) => Promise<void>;
   onOpenUndoModal: (batchId?: string) => void;
-  onNotify: (msg: string) => void;
+  onOpenPalette: () => void;
+  onSelectTab: (tab: NavTab) => void;
+  onNotify: (msg: string, tone?: "info" | "success" | "warn" | "error") => void;
 }
 
 export const CommandDesk: React.FC<CommandDeskProps> = ({
@@ -39,6 +46,8 @@ export const CommandDesk: React.FC<CommandDeskProps> = ({
   onRefresh,
   onUpdateConfig,
   onOpenUndoModal,
+  onOpenPalette,
+  onSelectTab,
   onNotify,
 }) => {
   const [scanning, setScanning] = useState(false);
@@ -120,6 +129,15 @@ export const CommandDesk: React.FC<CommandDeskProps> = ({
         </div>
       </header>
 
+      {/* Live Busy Stage Banner */}
+      {runtime?.busy && (
+        <div className="live-thinking-bar">
+          <span className="pulse-dot busy" />
+          <span style={{ fontWeight: 600 }}>本地 AI 正在运行</span>
+          <span style={{ color: "var(--ink-secondary)" }}>{runtime.current_stage}</span>
+        </div>
+      )}
+
       {/* Tactile Archival Drop Zone */}
       <div
         className={`drop-zone ${isDragging ? "drag-active" : ""}`}
@@ -148,9 +166,37 @@ export const CommandDesk: React.FC<CommandDeskProps> = ({
         </span>
       </div>
 
-      {/* Two-Pillar Live Telemetry */}
+      {/* Quick Omni-Action Strip */}
+      <div className="omni-strip">
+        <button className="omni-btn" onClick={onOpenPalette}>
+          <Search size={14} color="var(--seal-red)" />
+          <span>极速命令面板：搜文件 / 贴网址 / 切动作</span>
+          <kbd className="kbd-chip" style={{ marginLeft: "auto" }}>Ctrl+K</kbd>
+        </button>
+        <button className="omni-btn" onClick={() => onSelectTab("search")}>
+          <Database size={14} color="var(--cobalt)" />
+          <span>智能找文件 & 目录 DNA</span>
+          <kbd className="kbd-chip" style={{ marginLeft: "auto" }}>Ctrl+2</kbd>
+        </button>
+        <button className="omni-btn" onClick={() => onSelectTab("web")}>
+          <Globe size={14} color="var(--sage)" />
+          <span>网页智库 AI 识别</span>
+          <kbd className="kbd-chip" style={{ marginLeft: "auto" }}>Ctrl+3</kbd>
+        </button>
+        <button className="omni-btn" onClick={() => onSelectTab("atlas")}>
+          <Compass size={14} color="var(--brass)" />
+          <span>Obsidian 全景图谱</span>
+          <kbd className="kbd-chip" style={{ marginLeft: "auto" }}>Ctrl+6</kbd>
+        </button>
+      </div>
+
+      {/* Two-Pillar Live Telemetry (Clickable) */}
       <section className="grid-4">
-        <div className="stat-card">
+        <button
+          className="stat-card stat-card-btn"
+          onClick={() => api.revealPath(config.sync_root)}
+          title="点击在资源管理器中打开云同步文档库"
+        >
           <div className="stat-label">
             <span>☁️ 云同步文档库</span>
             <Cloud size={15} color="var(--sage)" />
@@ -162,34 +208,46 @@ export const CommandDesk: React.FC<CommandDeskProps> = ({
             {config.university_subdir} {stats?.university_files ?? 0} · {config.daily_subdir}{" "}
             {stats?.daily_files ?? 0}
           </div>
-        </div>
+        </button>
 
-        <div className="stat-card">
+        <button
+          className="stat-card stat-card-btn"
+          onClick={() => api.revealPath(config.projects_root)}
+          title="点击在资源管理器中打开本地代码项目库"
+        >
           <div className="stat-label">
             <span>💻 本地代码项目库</span>
             <Code2 size={15} color="var(--cobalt)" />
           </div>
           <div className="stat-value font-mono">{stats?.project_repos ?? 0}</div>
           <div className="stat-sub">独立工程 · 严格隔离不上云</div>
-        </div>
+        </button>
 
-        <div className="stat-card">
+        <button
+          className="stat-card stat-card-btn"
+          onClick={() => api.revealPath(config.inbox_dir)}
+          title="点击打开智能整理收件箱"
+        >
           <div className="stat-label">
             <span>📥 整理箱待处理</span>
             <Inbox size={15} color="var(--seal-red)" />
           </div>
           <div className="stat-value font-mono">{stats?.inbox_pending ?? 0}</div>
           <div className="stat-sub">拖入 3 秒后自动触发深度分类</div>
-        </div>
+        </button>
 
-        <div className="stat-card">
+        <button
+          className="stat-card stat-card-btn"
+          onClick={() => onSelectTab("search")}
+          title="点击前往智能找文件查看全部已建档简述"
+        >
           <div className="stat-label">
             <span>🧠 AI 知识索引条目</span>
             <Brain size={15} color="var(--brass)" />
           </div>
           <div className="stat-value font-mono">{stats?.ai_indexed_items ?? 0}</div>
           <div className="stat-sub">共完成 {stats?.total_batches ?? 0} 批次智能归档</div>
-        </div>
+        </button>
       </section>
 
       {/* 5-in-1 Lightweight Pipeline Switches */}

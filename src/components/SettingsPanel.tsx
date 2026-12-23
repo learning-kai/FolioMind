@@ -1,20 +1,34 @@
 import React, { useEffect, useState } from "react";
 import {
+  ArrowDownToLine,
   CheckCircle2,
   Cpu,
+  ExternalLink,
   FolderSearch,
+  Loader2,
   Power,
   RefreshCw,
   Save,
   Send,
+  Sparkles,
   XCircle,
 } from "lucide-react";
-import type { AppConfig, OllamaStatus, WatcherRuntimeStatus } from "../types";
+import type {
+  AppConfig,
+  OllamaStatus,
+  UpdateCheckResult,
+  UpdateProgressPayload,
+  WatcherRuntimeStatus,
+} from "../types";
 import { api } from "../lib/api";
 
 interface SettingsPanelProps {
   config: AppConfig;
   runtime: WatcherRuntimeStatus | null;
+  appVersion: string;
+  updateInfo: UpdateCheckResult | null;
+  updateProgress: UpdateProgressPayload | null;
+  onUpdateInfoChange: (info: UpdateCheckResult | null) => void;
   onSaveConfig: (cfg: AppConfig) => Promise<void>;
   onRefreshRuntime: () => void;
   onNotify: (msg: string) => void;
@@ -23,6 +37,10 @@ interface SettingsPanelProps {
 export const SettingsPanel: React.FC<SettingsPanelProps> = ({
   config,
   runtime,
+  appVersion,
+  updateInfo,
+  updateProgress,
+  onUpdateInfoChange,
   onSaveConfig,
   onRefreshRuntime,
   onNotify,
@@ -31,6 +49,8 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
   const [ollama, setOllama] = useState<OllamaStatus | null>(null);
   const [checking, setChecking] = useState(false);
   const [saving, setSaving] = useState(false);
+  const [checkingUpdate, setCheckingUpdate] = useState(false);
+  const [applyingUpdate, setApplyingUpdate] = useState(false);
 
   useEffect(() => {
     setDraft(config);
@@ -86,6 +106,50 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
       onNotify(`已安装右键「发送到 → FolioMind 智能整理」：${p}`);
     } catch (e) {
       onNotify(`安装失败：${String(e)}`);
+    }
+  };
+
+  const handleCheckUpdate = async () => {
+    setCheckingUpdate(true);
+    try {
+      if (
+        draft.update_repo !== config.update_repo ||
+        draft.update_mirror_prefix !== config.update_mirror_prefix ||
+        draft.enable_auto_update_check !== config.enable_auto_update_check
+      ) {
+        await onSaveConfig(draft);
+      }
+      const res = await api.checkUpdate();
+      onUpdateInfoChange(res);
+      onNotify(res.message);
+    } catch (e) {
+      onNotify(`检查更新失败：${String(e)}`);
+    } finally {
+      setCheckingUpdate(false);
+    }
+  };
+
+  const handleApplyUpdate = async () => {
+    if (!updateInfo || applyingUpdate) return;
+    setApplyingUpdate(true);
+    try {
+      const res = await api.downloadAndApplyUpdate(updateInfo);
+      onNotify(res.message);
+    } catch (e) {
+      onNotify(`智能更新失败：${String(e)}`);
+      setApplyingUpdate(false);
+    }
+  };
+
+  const handleSkipVersion = async () => {
+    if (!updateInfo?.latest_version) return;
+    try {
+      const updatedCfg = await api.skipUpdateVersion(updateInfo.latest_version);
+      setDraft(updatedCfg);
+      onUpdateInfoChange({ ...updateInfo, is_skipped: true });
+      onNotify(`已暂时忽略版本 v${updateInfo.latest_version}（后续有更新版本时会自动提醒）`);
+    } catch (e) {
+      onNotify(`操作失败：${String(e)}`);
     }
   };
 
@@ -335,6 +399,197 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
           </div>
         </section>
       </div>
+
+      {/* Smart Software Updater Card */}
+      <section className="card" style={{ marginBottom: 18 }}>
+        <div
+          style={{
+            display: "flex",
+            alignItems: "center",
+            justifyContent: "space-between",
+            gap: 12,
+            marginBottom: 14,
+            flexWrap: "wrap",
+          }}
+        >
+          <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+            <Sparkles size={17} color="var(--seal-red)" />
+            <h2 className="font-serif" style={{ fontSize: 18 }}>
+              智能软件更新
+            </h2>
+            <span className="pill pill-tag font-mono">当前 v{appVersion}</span>
+            {updateInfo?.has_update && (
+              <span className="pill pill-seal font-mono">
+                发现新版本 v{updateInfo.latest_version}
+              </span>
+            )}
+          </div>
+          <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+            <button
+              className="btn btn-sm"
+              onClick={handleCheckUpdate}
+              disabled={checkingUpdate || applyingUpdate}
+            >
+              {checkingUpdate ? (
+                <Loader2 size={13} className="spin-icon" />
+              ) : (
+                <RefreshCw size={13} />
+              )}
+              <span>{checkingUpdate ? "检查中..." : "立即检查更新"}</span>
+            </button>
+            {updateInfo?.html_url && (
+              <button
+                className="btn btn-sm"
+                onClick={() => api.openPath(updateInfo.html_url)}
+                title="在浏览器查看 GitHub Releases"
+              >
+                <ExternalLink size={13} />
+                <span>发布页</span>
+              </button>
+            )}
+          </div>
+        </div>
+
+        {updateInfo && (
+          <div
+            className={`update-status-banner ${
+              updateInfo.has_update
+                ? "is-available"
+                : updateInfo.status === "error"
+                ? "is-error"
+                : "is-ok"
+            }`}
+          >
+            <div
+              style={{
+                display: "flex",
+                alignItems: "center",
+                justifyContent: "space-between",
+                gap: 10,
+                flexWrap: "wrap",
+              }}
+            >
+              <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+                {updateInfo.has_update ? (
+                  <ArrowDownToLine size={15} />
+                ) : updateInfo.status === "error" ? (
+                  <XCircle size={15} />
+                ) : (
+                  <CheckCircle2 size={15} />
+                )}
+                <span>{updateInfo.message}</span>
+              </div>
+              <span className="font-mono" style={{ fontSize: 11.5, opacity: 0.8 }}>
+                检查于 {updateInfo.checked_at}
+              </span>
+            </div>
+
+            {updateInfo.has_update && updateInfo.release_notes && (
+              <pre className="update-notes-box">{updateInfo.release_notes}</pre>
+            )}
+
+            {updateInfo.has_update && (
+              <div
+                style={{
+                  display: "flex",
+                  alignItems: "center",
+                  gap: 8,
+                  marginTop: 10,
+                  flexWrap: "wrap",
+                }}
+              >
+                {updateInfo.download_url && (
+                  <button
+                    className="btn btn-primary btn-sm"
+                    onClick={handleApplyUpdate}
+                    disabled={applyingUpdate}
+                  >
+                    {applyingUpdate ? (
+                      <Loader2 size={13} className="spin-icon" />
+                    ) : (
+                      <ArrowDownToLine size={13} />
+                    )}
+                    <span>
+                      {applyingUpdate
+                        ? "正在下载并热更新..."
+                        : `一键下载并智能更新 (${
+                            updateInfo.asset_kind === "installer" ? "安装向导" : "无感热替换"
+                          })`}
+                    </span>
+                  </button>
+                )}
+                {!updateInfo.is_skipped && (
+                  <button
+                    className="btn btn-sm"
+                    onClick={handleSkipVersion}
+                    disabled={applyingUpdate}
+                  >
+                    忽略 v{updateInfo.latest_version}
+                  </button>
+                )}
+              </div>
+            )}
+
+            {updateProgress &&
+              (applyingUpdate ||
+                updateProgress.stage === "ready" ||
+                updateProgress.stage === "error") && (
+                <div className="update-progress-wrap">
+                  <div className="update-progress-meta">
+                    <span>{updateProgress.message}</span>
+                    <span className="font-mono">{Math.round(updateProgress.percent)}%</span>
+                  </div>
+                  <div className="update-progress-track">
+                    <div
+                      className="update-progress-fill"
+                      style={{
+                        width: `${Math.min(100, Math.max(0, updateProgress.percent))}%`,
+                      }}
+                    />
+                  </div>
+                </div>
+              )}
+          </div>
+        )}
+
+        <div className="switch-row" style={{ marginBottom: 12 }}>
+          <div>
+            <div style={{ fontWeight: 600, fontSize: 13 }}>启动后静默检查新版本</div>
+            <div className="form-hint">
+              启动 15 秒后及每 6 小时自动检测 GitHub Releases，智能匹配便携版/安装包并校验 SHA-256
+            </div>
+          </div>
+          <input
+            type="checkbox"
+            checked={draft.enable_auto_update_check}
+            onChange={(e) =>
+              setDraft({ ...draft, enable_auto_update_check: e.target.checked })
+            }
+          />
+        </div>
+
+        <div className="grid-2">
+          <div className="form-group" style={{ marginBottom: 0 }}>
+            <label className="form-label">更新源仓库（GitHub owner/repo）</label>
+            <input
+              className="text-input font-mono"
+              value={draft.update_repo}
+              onChange={(e) => setDraft({ ...draft, update_repo: e.target.value })}
+            />
+          </div>
+          <div className="form-group" style={{ marginBottom: 0 }}>
+            <label className="form-label">下载加速镜像前缀（选填，留空直连）</label>
+            <input
+              className="text-input font-mono"
+              placeholder="可选填自建或常用 GitHub 加速前缀，留空直连"
+              value={draft.update_mirror_prefix}
+              onChange={(e) =>
+                setDraft({ ...draft, update_mirror_prefix: e.target.value })
+              }
+            />
+          </div>
+        </div>
+      </section>
 
       {/* Path Settings */}
       <section className="card">

@@ -1,5 +1,6 @@
 use crate::atlas;
 use crate::config;
+use crate::file_intel;
 use crate::models::KnowledgeEntry;
 use crate::organizer;
 use anyhow::{Context, Result};
@@ -115,6 +116,58 @@ pub fn exposed_tools() -> Vec<ExposedToolSpec> {
             name: "foliomind_sync_bookmarks".into(),
             description: "Sync and deduplicate Edge & Chrome browser bookmarks into the configured Markdown knowledge file.".into(),
             input_schema: json!({"type": "object", "properties": {}}),
+        },
+        ExposedToolSpec {
+            name: "foliomind_smart_find".into(),
+            description: "Smart multi-signal file finder across Cloud Sync, Local Projects, and Inbox (or custom root_dir). Matches filenames, Folder DNA paths, AI content briefs, tags, entities, and optional deep document text peeking, returning exact paths with Folder DNA and document briefs.".into(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "query": { "type": "string", "description": "Keywords, topic, or natural-language search query (space/comma separated terms supported)" },
+                    "root_dir": { "type": "string", "description": "Optional custom directory to restrict search" },
+                    "deep_content_scan": { "type": "boolean", "description": "If true (default), peeks inside unindexed PDF/Word/PPT/Excel/Markdown/code files when filename/index has no match" },
+                    "auto_brief_unindexed": { "type": "boolean", "description": "If true, automatically calls local AI to generate briefs for top unindexed matched files" },
+                    "limit": { "type": "integer", "description": "Maximum results to return (default 20, max 60)" }
+                },
+                "required": ["query"]
+            }),
+        },
+        ExposedToolSpec {
+            name: "foliomind_inspect_file".into(),
+            description: "Intelligently read and recognize a local document's content (PDF, Word, PPT, Excel, Markdown, code, ZIP, images), generate a structured Chinese brief, key points, tags, entities, and Folder DNA, save to the knowledge index, and refresh the folder's WinShun-friendly 00_目录DNA与文件简述.md sidecar.".into(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string", "description": "Absolute path of the local file to inspect" },
+                    "force_refresh": { "type": "boolean", "description": "Force re-analysis even if cached brief is up-to-date (default false)" },
+                    "write_sidecar": { "type": "boolean", "description": "Refresh the folder's 00_目录DNA与文件简述.md sidecar for WinShun/Obsidian search (default true)" }
+                },
+                "required": ["path"]
+            }),
+        },
+        ExposedToolSpec {
+            name: "foliomind_get_folder_dna".into(),
+            description: "Inspect any local folder's semantic Folder DNA (relative vault position, file composition, subfolders) along with cached AI briefs and tags for every file inside.".into(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string", "description": "Absolute path of the folder (defaults to sync_root if omitted)" },
+                    "max_depth": { "type": "integer", "description": "Directory traversal depth (1-4, default 2)" },
+                    "include_briefs": { "type": "boolean", "description": "Include cached AI file briefs and tags (default true)" }
+                }
+            }),
+        },
+        ExposedToolSpec {
+            name: "foliomind_index_vault_briefs".into(),
+            description: "Incrementally scan a directory or both vaults, generate AI content briefs for unindexed/modified documents, and write per-folder 00_目录DNA与文件简述.md sidecars plus global index so WinShun, Everything, Obsidian, and MCP can locate files by content.".into(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "root_dir": { "type": "string", "description": "Optional specific directory to index (defaults to sync_root + projects_root)" },
+                    "max_files": { "type": "integer", "description": "Maximum new/modified files to AI-analyze in this batch (default 25, max 200)" },
+                    "write_sidecars": { "type": "boolean", "description": "Write 00_目录DNA与文件简述.md inside each scanned folder (default true)" }
+                }
+            }),
         },
     ]
 }
@@ -377,6 +430,65 @@ async fn dispatch_tool_call(name: &str, args: &Value) -> Result<String> {
                 "output_path": cfg.bookmarks_md_path
             }))?)
         }
+        "foliomind_smart_find" => {
+            let query = args.get("query").and_then(|v| v.as_str()).unwrap_or("");
+            let root_dir = args.get("root_dir").and_then(|v| v.as_str());
+            let deep = args
+                .get("deep_content_scan")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(true);
+            let auto_brief = args
+                .get("auto_brief_unindexed")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let limit = args.get("limit").and_then(|v| v.as_u64()).unwrap_or(20) as usize;
+            let res = file_intel::smart_find_files(&cfg, query, root_dir, deep, auto_brief, limit).await?;
+            Ok(serde_json::to_string_pretty(&res)?)
+        }
+        "foliomind_inspect_file" => {
+            let path = args
+                .get("path")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim();
+            if path.is_empty() {
+                anyhow::bail!("path must not be empty");
+            }
+            let force = args
+                .get("force_refresh")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let write_sidecar = args
+                .get("write_sidecar")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(true);
+            let entry = file_intel::inspect_and_brief_file(&cfg, Path::new(path), force, write_sidecar).await?;
+            Ok(serde_json::to_string_pretty(&entry)?)
+        }
+        "foliomind_get_folder_dna" => {
+            let dir_str = args
+                .get("path")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or(&cfg.sync_root);
+            let max_depth = args.get("max_depth").and_then(|v| v.as_u64()).unwrap_or(2) as usize;
+            let include_briefs = args
+                .get("include_briefs")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(true);
+            let report = file_intel::get_folder_dna_report(&cfg, Path::new(dir_str), max_depth, include_briefs)?;
+            Ok(serde_json::to_string_pretty(&report)?)
+        }
+        "foliomind_index_vault_briefs" => {
+            let root_dir = args.get("root_dir").and_then(|v| v.as_str());
+            let max_files = args.get("max_files").and_then(|v| v.as_u64()).unwrap_or(25) as usize;
+            let write_sidecars = args
+                .get("write_sidecars")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(true);
+            let res = file_intel::batch_index_vault_briefs(&cfg, root_dir, max_files, write_sidecars, |_| {}).await?;
+            Ok(serde_json::to_string_pretty(&res)?)
+        }
         other => anyhow::bail!("Unknown FolioMind MCP tool: {other}"),
     }
 }
@@ -497,10 +609,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn exposes_ten_well_formed_mcp_tools() {
+    fn exposes_fourteen_well_formed_mcp_tools() {
         let tools = exposed_tools();
-        assert_eq!(tools.len(), 10);
+        assert_eq!(tools.len(), 14);
         assert!(tools.iter().any(|t| t.name == "foliomind_organize_now"));
-        assert!(tools.iter().any(|t| t.name == "foliomind_undo_batch"));
+        assert!(tools.iter().any(|t| t.name == "foliomind_smart_find"));
+        assert!(tools.iter().any(|t| t.name == "foliomind_inspect_file"));
+        assert!(tools.iter().any(|t| t.name == "foliomind_get_folder_dna"));
+        assert!(tools.iter().any(|t| t.name == "foliomind_index_vault_briefs"));
     }
 }

@@ -25,6 +25,10 @@ export interface AppConfig {
   confidence_threshold: number;
   critic_threshold: number;
   theme: "archival" | "midnight" | string;
+  enable_auto_update_check: boolean;
+  update_repo: string;
+  update_mirror_prefix: string;
+  skipped_update_version: string;
 }
 
 export interface MoveRecord {
@@ -157,4 +161,145 @@ export interface SelfMcpInfo {
   clients: DetectedMcpClient[];
 }
 
-export type NavTab = "desk" | "rules" | "ledger" | "atlas" | "mcp" | "settings";
+export interface UpdateCheckResult {
+  status: "update_available" | "up_to_date" | "no_release" | "error" | string;
+  current_version: string;
+  latest_version: string;
+  has_update: boolean;
+  is_skipped: boolean;
+  release_name: string;
+  release_notes: string;
+  published_at: string;
+  html_url: string;
+  asset_name?: string | null;
+  asset_kind?: "exe" | "zip" | "installer" | string | null;
+  asset_size: number;
+  download_url?: string | null;
+  sha256_url?: string | null;
+  checked_at: string;
+  message: string;
+}
+
+export interface UpdateProgressPayload {
+  stage: "downloading" | "verifying" | "applying" | "ready" | "error" | string;
+  downloaded_bytes: number;
+  total_bytes: number;
+  percent: number;
+  message: string;
+}
+
+export interface UpdateApplyResult {
+  ok: boolean;
+  will_restart: boolean;
+  asset_kind: string;
+  sha256: string;
+  message: string;
+}
+
+export interface SavedWebsite {
+  id: string;
+  url: string;
+  final_url: string;
+  domain: string;
+  title: string;
+  raw_title: string;
+  site_name: string;
+  site_type: string;
+  category: string;
+  summary: string;
+  key_points: string[];
+  tags: string[];
+  user_note: string;
+  language: string;
+  reading_minutes: number;
+  word_count: number;
+  content_excerpt: string;
+  headings: string[];
+  favicon_url: string;
+  cover_image: string;
+  ai_analyzed: boolean;
+  ai_model: string;
+  ai_error?: string | null;
+  markdown_path?: string | null;
+  saved_at: string;
+  updated_at: string;
+}
+
+export interface KnowledgeEntry {
+  path: string;
+  src_name: string;
+  summary: string;
+  tags: string[];
+  reason: string;
+  confidence: number;
+  timestamp: string;
+  target_root: string;
+  doc_type: string;
+  key_points: string[];
+  entities: string[];
+  folder_dna: string;
+  content_snippet: string;
+  file_size: number;
+  mtime_secs: number;
+  ai_analyzed: boolean;
+}
+
+export interface FileSearchHit {
+  path: string;
+  name: string;
+  ext: string;
+  folder_dna: string;
+  brief: string;
+  doc_type: string;
+  key_points: string[];
+  tags: string[];
+  entities: string[];
+  matched_in: string[];
+  score: number;
+  size_bytes: number;
+  modified_at: string;
+  ai_analyzed: boolean;
+}
+
+export interface FileSearchResponse {
+  query: string;
+  total_scanned: number;
+  indexed_count: number;
+  hits: FileSearchHit[];
+  elapsed_ms: number;
+}
+
+export interface FolderFileBrief {
+  name: string;
+  path: string;
+  ext: string;
+  size_bytes: number;
+  modified_at: string;
+  doc_type: string;
+  brief: string;
+  tags: string[];
+  ai_analyzed: boolean;
+}
+
+export interface FolderDnaReport {
+  dir_path: string;
+  rel_path: string;
+  dna_summary: string;
+  file_count: number;
+  subdir_count: number;
+  subfolders: string[];
+  files: FolderFileBrief[];
+  sidecar_path?: string | null;
+}
+
+export interface VaultIndexResult {
+  scanned_files: number;
+  newly_analyzed: number;
+  skipped_unchanged: number;
+  failed: number;
+  sidecars_written: number;
+  global_index_path?: string | null;
+  elapsed_ms: number;
+}
+
+export type NavTab = "desk" | "search" | "web" | "rules" | "ledger" | "atlas" | "mcp" | "settings";

@@ -9,7 +9,7 @@ use crate::win_utils;
 use anyhow::Result;
 use chrono::Local;
 use regex::Regex;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -268,15 +268,19 @@ fn load_precedents(cfg: &AppConfig, limit: usize) -> String {
         .join("\n")
 }
 
-fn update_knowledge_index(records: &[MoveRecord]) {
-    let p = config::knowledge_index_path();
-    let mut map: BTreeMap<String, KnowledgeEntry> = fs::read_to_string(&p)
-        .ok()
-        .and_then(|s| serde_json::from_str(&s).ok())
-        .unwrap_or_default();
+fn update_knowledge_index(cfg: &AppConfig, records: &[MoveRecord]) {
+    let mut map = crate::file_intel::load_knowledge_map();
+    let mut touched_dirs: std::collections::BTreeSet<PathBuf> = std::collections::BTreeSet::new();
     for r in records {
         if r.action == "moved" {
-            let key = norm_path_key(Path::new(&r.dst));
+            let dst_path = Path::new(&r.dst);
+            let key = norm_path_key(dst_path);
+            let folder_dna = crate::file_intel::compute_folder_dna_label(cfg, dst_path);
+            let file_size = fs::metadata(dst_path).map(|m| m.len()).unwrap_or(0);
+            let mtime_secs = crate::file_intel::file_mtime_secs(dst_path);
+            if let Some(parent) = dst_path.parent() {
+                touched_dirs.insert(parent.to_path_buf());
+            }
             map.insert(
                 key,
                 KnowledgeEntry {
@@ -288,18 +292,23 @@ fn update_knowledge_index(records: &[MoveRecord]) {
                     confidence: r.confidence,
                     timestamp: r.timestamp.clone(),
                     target_root: r.target_root.clone(),
+                    doc_type: String::new(),
+                    key_points: Vec::new(),
+                    entities: Vec::new(),
+                    folder_dna,
+                    content_snippet: String::new(),
+                    file_size,
+                    mtime_secs,
+                    ai_analyzed: !r.summary.trim().is_empty(),
                 },
             );
         }
     }
-    if let Some(parent) = p.parent() {
-        let _ = fs::create_dir_all(parent);
-    }
-    let tmp = p.with_extension("json.tmp");
-    if let Ok(body) = serde_json::to_string_pretty(&map) {
-        if fs::write(&tmp, body).is_ok() {
-            let _ = fs::rename(&tmp, &p);
+    if crate::file_intel::save_knowledge_map(&map).is_ok() {
+        for dir in touched_dirs {
+            let _ = crate::file_intel::write_folder_dna_sidecar(cfg, &dir, &map);
         }
+        let _ = crate::file_intel::write_global_dna_index(cfg, &map);
     }
 }
 
@@ -671,7 +680,7 @@ where
     if !records.is_empty() {
         let combined_strategy = strategies.join("；");
         append_logs(cfg, &batch_id, &records, &combined_strategy);
-        update_knowledge_index(&records);
+        update_knowledge_index(cfg, &records);
         let elapsed = t_start.elapsed().as_secs_f64();
 
         on_stage("同步 Obsidian 全景知识图谱...");

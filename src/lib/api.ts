@@ -5,6 +5,9 @@ import { open } from "@tauri-apps/plugin-dialog";
 import type {
   AppConfig,
   AtlasSyncResult,
+  FileSearchResponse,
+  FolderDnaReport,
+  KnowledgeEntry,
   LiveEventPayload,
   McpProbeResult,
   McpServerConfig,
@@ -12,8 +15,13 @@ import type {
   MoveRecord,
   OllamaStatus,
   PillarStats,
+  SavedWebsite,
   SelfMcpInfo,
   UndoResult,
+  UpdateApplyResult,
+  UpdateCheckResult,
+  UpdateProgressPayload,
+  VaultIndexResult,
   WatcherRuntimeStatus,
 } from "../types";
 
@@ -66,6 +74,63 @@ export const api = {
     invoke<string>("register_self_mcp_to_client_cmd", { clientId }),
   selfTestMcpServer: () => invoke<McpProbeResult>("self_test_mcp_server_cmd"),
 
+  // Smart Software Updater APIs
+  getAppVersion: () => invoke<string>("get_app_version_cmd"),
+  checkUpdate: () => invoke<UpdateCheckResult>("check_update_cmd"),
+  downloadAndApplyUpdate: (check: UpdateCheckResult) =>
+    invoke<UpdateApplyResult>("download_and_apply_update_cmd", { check }),
+  skipUpdateVersion: (version: string) =>
+    invoke<AppConfig>("skip_update_version_cmd", { version }),
+
+  // Web Vault & AI Content Recognition APIs
+  listSavedWebsites: () => invoke<SavedWebsite[]>("list_saved_websites_cmd"),
+  clipWebsite: (url: string, userNote?: string) =>
+    invoke<SavedWebsite>("clip_website_cmd", {
+      url,
+      userNote: userNote?.trim() ? userNote.trim() : null,
+    }),
+  reanalyzeWebsite: (id: string) =>
+    invoke<SavedWebsite>("reanalyze_website_cmd", { id }),
+  updateWebsite: (id: string, userNote: string, category: string, tags: string[]) =>
+    invoke<SavedWebsite>("update_website_cmd", { id, userNote, category, tags }),
+  deleteWebsite: (id: string) =>
+    invoke<SavedWebsite[]>("delete_website_cmd", { id }),
+
+  // Smart File Finder, Document Briefs & Folder DNA APIs
+  smartFindFiles: (
+    query: string,
+    opts?: {
+      rootDir?: string | null;
+      deepContentScan?: boolean;
+      autoBriefUnindexed?: boolean;
+      limit?: number;
+    }
+  ) =>
+    invoke<FileSearchResponse>("smart_find_files_cmd", {
+      query,
+      rootDir: opts?.rootDir ?? null,
+      deepContentScan: opts?.deepContentScan ?? true,
+      autoBriefUnindexed: opts?.autoBriefUnindexed ?? false,
+      limit: opts?.limit ?? 30,
+    }),
+  inspectFile: (path: string, forceRefresh = true, writeSidecar = true) =>
+    invoke<KnowledgeEntry>("inspect_file_cmd", {
+      path,
+      forceRefresh,
+      writeSidecar,
+    }),
+  getFolderDna: (path?: string | null, maxDepth = 2) =>
+    invoke<FolderDnaReport>("get_folder_dna_cmd", {
+      path: path ?? null,
+      maxDepth,
+    }),
+  indexVaultBriefs: (opts?: { rootDir?: string | null; maxFiles?: number; writeSidecars?: boolean }) =>
+    invoke<VaultIndexResult>("index_vault_briefs_cmd", {
+      rootDir: opts?.rootDir ?? null,
+      maxFiles: opts?.maxFiles ?? 25,
+      writeSidecars: opts?.writeSidecars ?? true,
+    }),
+
   pickDirectory: async (defaultPath?: string): Promise<string | null> => {
     const res = await open({
       directory: true,
@@ -86,6 +151,12 @@ export const api = {
 
   onLiveEvent: (cb: (ev: LiveEventPayload) => void): Promise<UnlistenFn> =>
     listen<LiveEventPayload>("foliomind://event", (e) => cb(e.payload)),
+
+  onUpdateProgress: (cb: (ev: UpdateProgressPayload) => void): Promise<UnlistenFn> =>
+    listen<UpdateProgressPayload>("foliomind://update-progress", (e) => cb(e.payload)),
+
+  onUpdateAvailable: (cb: (ev: UpdateCheckResult) => void): Promise<UnlistenFn> =>
+    listen<UpdateCheckResult>("foliomind://update-available", (e) => cb(e.payload)),
 
   onFileDrop: (
     onEnter: () => void,

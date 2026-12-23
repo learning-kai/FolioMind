@@ -5,6 +5,7 @@ use crate::extractor;
 use crate::models::{AppConfig, LiveEventPayload, WatcherRuntimeStatus, WatcherState};
 use crate::ollama;
 use crate::organizer;
+use crate::updater;
 use crate::win_utils;
 use base64::Engine;
 use chrono::Local;
@@ -412,8 +413,33 @@ fn spawn_auto_ocr_if_scanned(cfg: AppConfig, pdf_paths: Vec<String>, app: AppHan
     });
 }
 
+/// Spawn periodic smart update checker (15s after launch, then every 6 hours).
+fn spawn_update_checker(app: AppHandle, state: Arc<SharedState>) {
+    tauri::async_runtime::spawn(async move {
+        tokio::time::sleep(Duration::from_secs(15)).await;
+        loop {
+            let cfg = state.config.read().await.clone();
+            if cfg.enable_auto_update_check {
+                let res = updater::check_for_updates(&cfg).await;
+                if res.has_update && !res.is_skipped {
+                    let _ = app.emit("foliomind://update-available", res.clone());
+                    if cfg.enable_toast_notifications {
+                        win_utils::notify_toast(
+                            &format!("FolioMind 发现新版本 v{}", res.latest_version),
+                            &res.message,
+                            "前往「引擎设置 → 智能软件更新」可一键热更新",
+                        );
+                    }
+                }
+            }
+            tokio::time::sleep(Duration::from_secs(6 * 3600)).await;
+        }
+    });
+}
+
 /// Spawn the unified 5-in-1 Tokio background daemon cleanly tied to the Tauri AppHandle.
 pub fn spawn_background_daemon(app: AppHandle, state: Arc<SharedState>) {
+    spawn_update_checker(app.clone(), state.clone());
     tauri::async_runtime::spawn(async move {
         let mut ws = load_watcher_state();
         let mut pending_sizes: HashMap<String, u64> = HashMap::new();

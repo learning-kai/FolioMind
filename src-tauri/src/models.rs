@@ -30,6 +30,22 @@ pub struct AppConfig {
     pub confidence_threshold: f64,
     pub critic_threshold: f64,
     pub theme: String,
+    #[serde(default = "default_true")]
+    pub enable_auto_update_check: bool,
+    #[serde(default = "default_update_repo")]
+    pub update_repo: String,
+    #[serde(default)]
+    pub update_mirror_prefix: String,
+    #[serde(default)]
+    pub skipped_update_version: String,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_update_repo() -> String {
+    "learning-kai/FolioMind".to_string()
 }
 
 impl Default for AppConfig {
@@ -76,6 +92,10 @@ impl Default for AppConfig {
             confidence_threshold: 0.60,
             critic_threshold: 0.85,
             theme: "archival".to_string(),
+            enable_auto_update_check: true,
+            update_repo: default_update_repo(),
+            update_mirror_prefix: String::new(),
+            skipped_update_version: String::new(),
         }
     }
 }
@@ -175,6 +195,85 @@ pub struct KnowledgeEntry {
     pub timestamp: String,
     #[serde(default)]
     pub target_root: String,
+    #[serde(default)]
+    pub doc_type: String,
+    #[serde(default)]
+    pub key_points: Vec<String>,
+    #[serde(default)]
+    pub entities: Vec<String>,
+    #[serde(default)]
+    pub folder_dna: String,
+    #[serde(default)]
+    pub content_snippet: String,
+    #[serde(default)]
+    pub file_size: u64,
+    #[serde(default)]
+    pub mtime_secs: i64,
+    #[serde(default)]
+    pub ai_analyzed: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FileSearchHit {
+    pub path: String,
+    pub name: String,
+    pub ext: String,
+    pub folder_dna: String,
+    pub brief: String,
+    pub doc_type: String,
+    pub key_points: Vec<String>,
+    pub tags: Vec<String>,
+    pub entities: Vec<String>,
+    pub matched_in: Vec<String>,
+    pub score: f64,
+    pub size_bytes: u64,
+    pub modified_at: String,
+    pub ai_analyzed: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FileSearchResponse {
+    pub query: String,
+    pub total_scanned: usize,
+    pub indexed_count: usize,
+    pub hits: Vec<FileSearchHit>,
+    pub elapsed_ms: u128,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FolderFileBrief {
+    pub name: String,
+    pub path: String,
+    pub ext: String,
+    pub size_bytes: u64,
+    pub modified_at: String,
+    pub doc_type: String,
+    pub brief: String,
+    pub tags: Vec<String>,
+    pub ai_analyzed: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FolderDnaReport {
+    pub dir_path: String,
+    pub rel_path: String,
+    pub dna_summary: String,
+    pub file_count: usize,
+    pub subdir_count: usize,
+    pub subfolders: Vec<String>,
+    pub files: Vec<FolderFileBrief>,
+    pub sidecar_path: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct VaultIndexResult {
+    pub scanned_files: usize,
+    pub newly_analyzed: usize,
+    pub skipped_unchanged: usize,
+    pub failed: usize,
+    pub sidecars_written: usize,
+    pub global_index_path: Option<String>,
+    pub elapsed_ms: u128,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -238,7 +337,75 @@ pub struct WatcherState {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LiveEventPayload {
-    pub kind: String, // "stage" | "batch_done" | "screenshot" | "wechat_copy" | "bookmarks" | "ocr" | "error"
+    pub kind: String, // "stage" | "batch_done" | "screenshot" | "wechat_copy" | "bookmarks" | "ocr" | "web_saved" | "error"
     pub message: String,
     pub timestamp: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UpdateCheckResult {
+    pub status: String, // "update_available" | "up_to_date" | "no_release" | "error"
+    pub current_version: String,
+    pub latest_version: String,
+    pub has_update: bool,
+    pub is_skipped: bool,
+    pub release_name: String,
+    pub release_notes: String,
+    pub published_at: String,
+    pub html_url: String,
+    pub asset_name: Option<String>,
+    pub asset_kind: Option<String>, // "exe" | "zip" | "installer"
+    pub asset_size: u64,
+    pub download_url: Option<String>,
+    pub sha256_url: Option<String>,
+    pub checked_at: String,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UpdateProgressPayload {
+    pub stage: String, // "downloading" | "verifying" | "applying" | "ready" | "error"
+    pub downloaded_bytes: u64,
+    pub total_bytes: u64,
+    pub percent: f64,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UpdateApplyResult {
+    pub ok: bool,
+    pub will_restart: bool,
+    pub asset_kind: String,
+    pub sha256: String,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SavedWebsite {
+    pub id: String,
+    pub url: String,
+    pub final_url: String,
+    pub domain: String,
+    pub title: String,
+    pub raw_title: String,
+    pub site_name: String,
+    pub site_type: String,
+    pub category: String,
+    pub summary: String,
+    pub key_points: Vec<String>,
+    pub tags: Vec<String>,
+    pub user_note: String,
+    pub language: String,
+    pub reading_minutes: usize,
+    pub word_count: usize,
+    pub content_excerpt: String,
+    pub headings: Vec<String>,
+    pub favicon_url: String,
+    pub cover_image: String,
+    pub ai_analyzed: bool,
+    pub ai_model: String,
+    pub ai_error: Option<String>,
+    pub markdown_path: Option<String>,
+    pub saved_at: String,
+    pub updated_at: String,
 }

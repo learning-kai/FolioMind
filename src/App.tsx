@@ -1,20 +1,44 @@
 import React, { useCallback, useEffect, useState } from "react";
-import { RotateCcw, X } from "lucide-react";
+import { RotateCcw, Upload, X } from "lucide-react";
 import type {
   AppConfig,
   MoveRecord,
   NavTab,
   PillarStats,
+  UpdateCheckResult,
+  UpdateProgressPayload,
   WatcherRuntimeStatus,
 } from "./types";
 import { api } from "./lib/api";
 import { Sidebar } from "./components/Sidebar";
 import { CommandDesk } from "./components/CommandDesk";
+import { CommandPalette } from "./components/CommandPalette";
+import { FileSearchPanel } from "./components/FileSearchPanel";
+import { WebVaultPanel } from "./components/WebVaultPanel";
 import { RulesEditor } from "./components/RulesEditor";
 import { ActivityLedger } from "./components/ActivityLedger";
 import { AtlasPanel } from "./components/AtlasPanel";
 import { McpPanel } from "./components/McpPanel";
 import { SettingsPanel } from "./components/SettingsPanel";
+
+type ToastTone = "info" | "success" | "warn" | "error";
+
+interface ToastItem {
+  id: number;
+  msg: string;
+  tone: ToastTone;
+}
+
+const TAB_SHORTCUTS: NavTab[] = [
+  "desk",
+  "search",
+  "web",
+  "rules",
+  "ledger",
+  "atlas",
+  "mcp",
+  "settings",
+];
 
 export default function App() {
   const [activeTab, setActiveTab] = useState<NavTab>("desk");
@@ -23,7 +47,13 @@ export default function App() {
   const [runtime, setRuntime] = useState<WatcherRuntimeStatus | null>(null);
   const [history, setHistory] = useState<MoveRecord[]>([]);
   const [isDragging, setIsDragging] = useState(false);
-  const [toast, setToast] = useState<string | null>(null);
+  const [toasts, setToasts] = useState<ToastItem[]>([]);
+  const [paletteOpen, setPaletteOpen] = useState(false);
+
+  const [appVersion, setAppVersion] = useState<string>("1.1.0");
+  const [updateInfo, setUpdateInfo] = useState<UpdateCheckResult | null>(null);
+  const [updateProgress, setUpdateProgress] = useState<UpdateProgressPayload | null>(null);
+  const [liveStage, setLiveStage] = useState<string | null>(null);
 
   // Self-learning Undo Modal state
   const [undoModalBatch, setUndoModalBatch] = useState<string | null | undefined>(undefined);
@@ -31,25 +61,39 @@ export default function App() {
   const [undoReason, setUndoReason] = useState("");
   const [undoBusy, setUndoBusy] = useState(false);
 
-  const notify = useCallback((msg: string) => {
-    setToast(msg);
+  const notify = useCallback((msg: string, tone?: ToastTone) => {
+    const inferred: ToastTone =
+      tone ||
+      (msg.includes("失败") || msg.includes("异常") || msg.includes("无法")
+        ? "error"
+        : msg.includes("完成") || msg.includes("已保存") || msg.includes("已收录") || msg.includes("已复制")
+        ? "success"
+        : "info");
+    const id = Date.now() + Math.floor(Math.random() * 1000);
+    setToasts((prev) => [...prev.slice(-2), { id, msg, tone: inferred }]);
     setTimeout(() => {
-      setToast((cur) => (cur === msg ? null : cur));
-    }, 4200);
+      setToasts((prev) => prev.filter((t) => t.id !== id));
+    }, 4500);
   }, []);
+
+  const dismissToast = (id: number) => {
+    setToasts((prev) => prev.filter((t) => t.id !== id));
+  };
 
   const refreshAll = useCallback(async () => {
     try {
-      const [cfg, st, rt, hist] = await Promise.all([
+      const [cfg, st, rt, hist, ver] = await Promise.all([
         api.getConfig(),
         api.getStats(),
         api.getRuntimeStatus(),
         api.getHistory(),
+        api.getAppVersion().catch(() => "1.1.0"),
       ]);
       setConfig(cfg);
       setStats(st);
       setRuntime(rt);
       setHistory(hist);
+      setAppVersion(ver);
       document.documentElement.setAttribute("data-theme", cfg.theme || "archival");
     } catch (e) {
       console.error("Failed to load state:", e);
@@ -69,13 +113,41 @@ export default function App() {
     return () => clearInterval(timer);
   }, [refreshAll, refreshRuntimeOnly]);
 
-  // Live Rust backend events + Native OS drag-and-drop into window
+  // Global Keyboard Shortcuts: Ctrl+K (Palette) & Ctrl+1..8 (Tabs)
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k") {
+        e.preventDefault();
+        setPaletteOpen((prev) => !prev);
+        return;
+      }
+      if ((e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey) {
+        const idx = Number(e.key) - 1;
+        if (idx >= 0 && idx < TAB_SHORTCUTS.length) {
+          e.preventDefault();
+          setPaletteOpen(false);
+          setActiveTab(TAB_SHORTCUTS[idx]);
+        }
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, []);
+
+  // Live Rust backend events + Smart Updater events + Native OS drag-and-drop
   useEffect(() => {
     let unlistenEv: (() => void) | undefined;
     let unlistenDrop: (() => void) | undefined;
+    let unlistenUpdateAvail: (() => void) | undefined;
+    let unlistenUpdateProg: (() => void) | undefined;
 
     api
       .onLiveEvent((ev) => {
+        if (ev.kind === "stage") {
+          setLiveStage(ev.message);
+        } else if (ev.kind === "web_saved" || ev.kind === "index_done") {
+          setLiveStage(null);
+        }
         setRuntime((prev) =>
           prev
             ? {
@@ -86,12 +158,31 @@ export default function App() {
             : prev
         );
         if (ev.kind === "batch_done" || ev.kind === "screenshot" || ev.kind === "wechat_copy") {
-          notify(ev.message);
+          notify(ev.message, "success");
           refreshAll();
         }
       })
       .then((fn) => {
         unlistenEv = fn;
+      });
+
+    api
+      .onUpdateAvailable((info) => {
+        setUpdateInfo(info);
+        if (info.has_update && !info.is_skipped) {
+          notify(`发现新版本 v${info.latest_version}，可前往「引擎设置」一键更新`, "info");
+        }
+      })
+      .then((fn) => {
+        unlistenUpdateAvail = fn;
+      });
+
+    api
+      .onUpdateProgress((prog) => {
+        setUpdateProgress(prog);
+      })
+      .then((fn) => {
+        unlistenUpdateProg = fn;
       });
 
     api
@@ -101,10 +192,13 @@ export default function App() {
         async (paths) => {
           try {
             const [moved, copied] = await api.dispatchPathsToInbox(paths);
-            notify(`已投递 ${moved + copied} 项（移入 ${moved} · 保护复制 ${copied}），3 秒后自动深度分类`);
+            notify(
+              `已投递 ${moved + copied} 项（移入 ${moved} · 保护复制 ${copied}），3 秒后自动深度分类`,
+              "success"
+            );
             refreshAll();
           } catch (e) {
-            notify(`投递失败：${String(e)}`);
+            notify(`投递失败：${String(e)}`, "error");
           }
         }
       )
@@ -115,6 +209,8 @@ export default function App() {
     return () => {
       unlistenEv?.();
       unlistenDrop?.();
+      unlistenUpdateAvail?.();
+      unlistenUpdateProg?.();
     };
   }, [notify, refreshAll]);
 
@@ -128,13 +224,60 @@ export default function App() {
     if (!config) return;
     const nextTheme = config.theme === "midnight" ? "archival" : "midnight";
     await handleSaveConfig({ ...config, theme: nextTheme });
+    notify(nextTheme === "midnight" ? "已切换至「深夜书房」主题" : "已切换至「宣纸浅色」主题", "info");
   };
 
   const handleToggleRunning = async () => {
     const next = !(runtime?.running ?? true);
     await api.toggleWatcherRunning(next);
     refreshRuntimeOnly();
-    notify(next ? "已恢复 5 合 1 后台自动守护" : "已暂停后台自动监听");
+    notify(next ? "已恢复 5 合 1 后台自动守护" : "已暂停后台自动监听", "info");
+  };
+
+  const handleQuickOrganize = async () => {
+    try {
+      const recs = await api.triggerOrganizeNow();
+      notify(
+        recs.length ? `深度整理完成：共处理 ${recs.length} 项` : "整理箱当前为空，无需处理",
+        "success"
+      );
+      refreshAll();
+    } catch (e) {
+      notify(`整理失败：${String(e)}`, "error");
+    }
+  };
+
+  const handleQuickSyncAtlas = async () => {
+    try {
+      const res = await api.syncAtlas();
+      notify(`Obsidian 全景图谱已刷新（写入 ${res.notes_written} 份笔记）`, "success");
+    } catch (e) {
+      notify(`刷新图谱失败：${String(e)}`, "error");
+    }
+  };
+
+  const handleQuickCheckUpdate = async () => {
+    setActiveTab("settings");
+    try {
+      const res = await api.checkUpdate();
+      setUpdateInfo(res);
+      notify(res.message, res.has_update ? "info" : "success");
+    } catch (e) {
+      notify(`检查更新失败：${String(e)}`, "error");
+    }
+  };
+
+  const handleQuickIndexVault = async () => {
+    setActiveTab("search");
+    try {
+      const res = await api.indexVaultBriefs({ maxFiles: 25, writeSidecars: true });
+      notify(
+        `增量建档完成：新识别 ${res.newly_analyzed} 份，写入 ${res.sidecars_written} 个目录 DNA 文件`,
+        "success"
+      );
+    } catch (e) {
+      notify(`建档失败：${String(e)}`, "error");
+    }
   };
 
   const openUndoModal = (batchId?: string) => {
@@ -149,11 +292,12 @@ export default function App() {
       const res = await api.undoBatch(undoModalBatch ?? null, undoReason.trim() || null);
       setUndoOpen(false);
       notify(
-        `已安全撤回 ${res.restored_count} 项至防回吸目录${res.rule_learned ? "，并永久记住了你的纠偏偏好！" : ""}`
+        `已安全撤回 ${res.restored_count} 项至防回吸目录${res.rule_learned ? "，并永久记住了你的纠偏偏好！" : ""}`,
+        "success"
       );
       refreshAll();
     } catch (e) {
-      notify(`撤回失败：${String(e)}`);
+      notify(`撤回失败：${String(e)}`, "error");
     } finally {
       setUndoBusy(false);
     }
@@ -179,45 +323,94 @@ export default function App() {
       <Sidebar
         activeTab={activeTab}
         onSelectTab={setActiveTab}
+        onOpenPalette={() => setPaletteOpen(true)}
         pendingCount={stats?.inbox_pending ?? 0}
         runtime={runtime}
         onToggleRunning={handleToggleRunning}
         theme={config.theme || "archival"}
         onToggleTheme={handleToggleTheme}
+        appVersion={appVersion}
+        updateInfo={updateInfo}
       />
 
       <main className="main-viewport">
-        {activeTab === "desk" && (
-          <CommandDesk
-            config={config}
-            stats={stats}
-            runtime={runtime}
-            history={history}
-            isDragging={isDragging}
-            onRefresh={refreshAll}
-            onUpdateConfig={handleSaveConfig}
-            onOpenUndoModal={openUndoModal}
-            onNotify={notify}
-          />
-        )}
-        {activeTab === "rules" && <RulesEditor onNotify={notify} />}
-        {activeTab === "ledger" && (
-          <ActivityLedger history={history} onOpenUndoModal={openUndoModal} />
-        )}
-        {activeTab === "atlas" && (
-          <AtlasPanel config={config} stats={stats} onNotify={notify} />
-        )}
-        {activeTab === "mcp" && <McpPanel config={config} onNotify={notify} />}
-        {activeTab === "settings" && (
-          <SettingsPanel
-            config={config}
-            runtime={runtime}
-            onSaveConfig={handleSaveConfig}
-            onRefreshRuntime={refreshRuntimeOnly}
-            onNotify={notify}
-          />
-        )}
+        <div key={activeTab} className="view-fade">
+          {activeTab === "desk" && (
+            <CommandDesk
+              config={config}
+              stats={stats}
+              runtime={runtime}
+              history={history}
+              isDragging={isDragging}
+              onRefresh={refreshAll}
+              onUpdateConfig={handleSaveConfig}
+              onOpenUndoModal={openUndoModal}
+              onOpenPalette={() => setPaletteOpen(true)}
+              onSelectTab={setActiveTab}
+              onNotify={notify}
+            />
+          )}
+          {activeTab === "search" && (
+            <FileSearchPanel config={config} liveStage={liveStage} onNotify={notify} />
+          )}
+          {activeTab === "web" && (
+            <WebVaultPanel liveStage={liveStage} onNotify={notify} />
+          )}
+          {activeTab === "rules" && <RulesEditor onNotify={notify} />}
+          {activeTab === "ledger" && (
+            <ActivityLedger history={history} onOpenUndoModal={openUndoModal} />
+          )}
+          {activeTab === "atlas" && (
+            <AtlasPanel config={config} stats={stats} onNotify={notify} />
+          )}
+          {activeTab === "mcp" && <McpPanel config={config} onNotify={notify} />}
+          {activeTab === "settings" && (
+            <SettingsPanel
+              config={config}
+              runtime={runtime}
+              appVersion={appVersion}
+              updateInfo={updateInfo}
+              updateProgress={updateProgress}
+              onUpdateInfoChange={setUpdateInfo}
+              onSaveConfig={handleSaveConfig}
+              onRefreshRuntime={refreshRuntimeOnly}
+              onNotify={notify}
+            />
+          )}
+        </div>
       </main>
+
+      {/* Global Ctrl+K Command Palette */}
+      <CommandPalette
+        open={paletteOpen}
+        onClose={() => setPaletteOpen(false)}
+        theme={config.theme || "archival"}
+        onSelectTab={setActiveTab}
+        onToggleTheme={handleToggleTheme}
+        onOrganizeNow={handleQuickOrganize}
+        onOpenUndoModal={() => openUndoModal(undefined)}
+        onSyncAtlas={handleQuickSyncAtlas}
+        onCheckUpdate={handleQuickCheckUpdate}
+        onQuickIndexVault={handleQuickIndexVault}
+        onNotify={notify}
+      />
+
+      {/* Full-Window Tactile Drop Curtain (works on ANY tab!) */}
+      {isDragging && activeTab !== "desk" && (
+        <div className="drop-curtain">
+          <div className="drop-curtain-card">
+            <div className="drop-icon-box" style={{ margin: "0 auto 14px" }}>
+              <Upload size={26} />
+            </div>
+            <div className="font-serif" style={{ fontSize: 22, fontWeight: 700, marginBottom: 6 }}>
+              松开即可投递至 FolioMind 整理箱
+            </div>
+            <div style={{ fontSize: 13.5, color: "var(--ink-secondary)" }}>
+              3 秒后自动触发本地 AI 深度分类、生成文档内容简述并写入目录 DNA（赋能 Win顺 检索）
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* Self-Learning Undo Modal */}
       {undoOpen && (
@@ -256,7 +449,21 @@ export default function App() {
         </div>
       )}
 
-      {toast && <div className="inapp-toast">{toast}</div>}
+      {/* Multi-Toast Notification Stack */}
+      {toasts.length > 0 && (
+        <div className="toast-stack">
+          {toasts.map((t) => (
+            <div
+              key={t.id}
+              className={`inapp-toast tone-${t.tone}`}
+              onClick={() => dismissToast(t.id)}
+              title="点击关闭提示"
+            >
+              <span>{t.msg}</span>
+            </div>
+          ))}
+        </div>
+      )}
     </div>
   );
 }

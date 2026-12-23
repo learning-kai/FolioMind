@@ -3,17 +3,21 @@ pub mod config;
 pub mod dedup;
 pub mod dna;
 pub mod extractor;
+pub mod file_intel;
 pub mod mcp;
 pub mod mcp_server;
 pub mod models;
 pub mod ollama;
 pub mod organizer;
+pub mod updater;
 pub mod watcher;
+pub mod web_clipper;
 pub mod win_utils;
 
 use crate::models::{
-    AppConfig, AtlasSyncResult, MoveRecord, OllamaStatus, PillarStats, UndoResult,
-    WatcherRuntimeStatus,
+    AppConfig, AtlasSyncResult, FileSearchResponse, FolderDnaReport, KnowledgeEntry, MoveRecord,
+    OllamaStatus, PillarStats, SavedWebsite, UndoResult, UpdateApplyResult, UpdateCheckResult,
+    VaultIndexResult, WatcherRuntimeStatus,
 };
 use crate::watcher::SharedState;
 use std::sync::Arc;
@@ -265,6 +269,261 @@ async fn self_test_mcp_server_cmd() -> Result<mcp::McpProbeResult, String> {
     Ok(mcp::probe_self_mcp_server().await)
 }
 
+// ---------- Smart Software Updater ----------
+
+#[tauri::command]
+fn get_app_version_cmd() -> String {
+    updater::CURRENT_VERSION.to_string()
+}
+
+#[tauri::command]
+async fn check_update_cmd(state: State<'_, Arc<SharedState>>) -> Result<UpdateCheckResult, String> {
+    let cfg = state.config.read().await.clone();
+    Ok(updater::check_for_updates(&cfg).await)
+}
+
+#[tauri::command]
+async fn download_and_apply_update_cmd(
+    app: AppHandle,
+    check: UpdateCheckResult,
+    state: State<'_, Arc<SharedState>>,
+) -> Result<UpdateApplyResult, String> {
+    let cfg = state.config.read().await.clone();
+    let res = updater::download_and_apply_update(&app, &cfg, &check)
+        .await
+        .map_err(|e| e.to_string())?;
+    if res.will_restart {
+        let app_h = app.clone();
+        tauri::async_runtime::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(650)).await;
+            app_h.exit(0);
+        });
+    }
+    Ok(res)
+}
+
+#[tauri::command]
+async fn skip_update_version_cmd(
+    version: String,
+    state: State<'_, Arc<SharedState>>,
+) -> Result<AppConfig, String> {
+    let mut cfg = state.config.read().await.clone();
+    cfg.skipped_update_version = version.trim().trim_start_matches(['v', 'V']).to_string();
+    config::save_config(&cfg).map_err(|e| e.to_string())?;
+    *state.config.write().await = cfg.clone();
+    Ok(cfg)
+}
+
+// ---------- Web Vault & AI Content Recognition ----------
+
+#[tauri::command]
+fn list_saved_websites_cmd() -> Result<Vec<SavedWebsite>, String> {
+    Ok(web_clipper::load_websites())
+}
+
+#[tauri::command]
+async fn clip_website_cmd(
+    app: AppHandle,
+    url: String,
+    user_note: Option<String>,
+    state: State<'_, Arc<SharedState>>,
+) -> Result<SavedWebsite, String> {
+    let cfg = state.config.read().await.clone();
+    let note = user_note.unwrap_or_default();
+    let app_clone = app.clone();
+    let saved = web_clipper::clip_and_save_website(&cfg, &url, &note, move |stage| {
+        let _ = app_clone.emit(
+            "foliomind://event",
+            models::LiveEventPayload {
+                kind: "stage".to_string(),
+                message: stage.to_string(),
+                timestamp: chrono::Local::now().format("%H:%M:%S").to_string(),
+            },
+        );
+    })
+    .await
+    .map_err(|e| e.to_string())?;
+
+    let _ = app.emit(
+        "foliomind://event",
+        models::LiveEventPayload {
+            kind: "web_saved".to_string(),
+            message: format!("已收录网页并完成智能识别：{}", saved.title),
+            timestamp: chrono::Local::now().format("%H:%M:%S").to_string(),
+        },
+    );
+    Ok(saved)
+}
+
+#[tauri::command]
+async fn reanalyze_website_cmd(
+    app: AppHandle,
+    id: String,
+    state: State<'_, Arc<SharedState>>,
+) -> Result<SavedWebsite, String> {
+    let cfg = state.config.read().await.clone();
+    let app_clone = app.clone();
+    let updated = web_clipper::reanalyze_website(&cfg, &id, move |stage| {
+        let _ = app_clone.emit(
+            "foliomind://event",
+            models::LiveEventPayload {
+                kind: "stage".to_string(),
+                message: stage.to_string(),
+                timestamp: chrono::Local::now().format("%H:%M:%S").to_string(),
+            },
+        );
+    })
+    .await
+    .map_err(|e| e.to_string())?;
+
+    let _ = app.emit(
+        "foliomind://event",
+        models::LiveEventPayload {
+            kind: "web_saved".to_string(),
+            message: format!("已重新识别网页内容：{}", updated.title),
+            timestamp: chrono::Local::now().format("%H:%M:%S").to_string(),
+        },
+    );
+    Ok(updated)
+}
+
+#[tauri::command]
+async fn update_website_cmd(
+    id: String,
+    user_note: String,
+    category: String,
+    tags: Vec<String>,
+    state: State<'_, Arc<SharedState>>,
+) -> Result<SavedWebsite, String> {
+    let cfg = state.config.read().await.clone();
+    tokio::task::spawn_blocking(move || {
+        web_clipper::update_website_metadata(&cfg, &id, user_note, category, tags)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+    .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn delete_website_cmd(
+    id: String,
+    state: State<'_, Arc<SharedState>>,
+) -> Result<Vec<SavedWebsite>, String> {
+    let cfg = state.config.read().await.clone();
+    tokio::task::spawn_blocking(move || web_clipper::delete_website(&cfg, &id))
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| e.to_string())
+}
+
+// ---------- Smart File Finder, Document Briefs & Folder DNA ----------
+
+#[tauri::command]
+async fn smart_find_files_cmd(
+    query: String,
+    root_dir: Option<String>,
+    deep_content_scan: Option<bool>,
+    auto_brief_unindexed: Option<bool>,
+    limit: Option<usize>,
+    state: State<'_, Arc<SharedState>>,
+) -> Result<FileSearchResponse, String> {
+    let cfg = state.config.read().await.clone();
+    file_intel::smart_find_files(
+        &cfg,
+        &query,
+        root_dir.as_deref(),
+        deep_content_scan.unwrap_or(true),
+        auto_brief_unindexed.unwrap_or(false),
+        limit.unwrap_or(30),
+    )
+    .await
+    .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn inspect_file_cmd(
+    path: String,
+    force_refresh: Option<bool>,
+    write_sidecar: Option<bool>,
+    state: State<'_, Arc<SharedState>>,
+) -> Result<KnowledgeEntry, String> {
+    let cfg = state.config.read().await.clone();
+    file_intel::inspect_and_brief_file(
+        &cfg,
+        std::path::Path::new(&path),
+        force_refresh.unwrap_or(true),
+        write_sidecar.unwrap_or(true),
+    )
+    .await
+    .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn get_folder_dna_cmd(
+    path: Option<String>,
+    max_depth: Option<usize>,
+    state: State<'_, Arc<SharedState>>,
+) -> Result<FolderDnaReport, String> {
+    let cfg = state.config.read().await.clone();
+    let target = path
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| cfg.sync_root.clone());
+    tokio::task::spawn_blocking(move || {
+        file_intel::get_folder_dna_report(
+            &cfg,
+            std::path::Path::new(&target),
+            max_depth.unwrap_or(2),
+            true,
+        )
+    })
+    .await
+    .map_err(|e| e.to_string())?
+    .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn index_vault_briefs_cmd(
+    app: AppHandle,
+    root_dir: Option<String>,
+    max_files: Option<usize>,
+    write_sidecars: Option<bool>,
+    state: State<'_, Arc<SharedState>>,
+) -> Result<VaultIndexResult, String> {
+    let cfg = state.config.read().await.clone();
+    let app_clone = app.clone();
+    let res = file_intel::batch_index_vault_briefs(
+        &cfg,
+        root_dir.as_deref(),
+        max_files.unwrap_or(25),
+        write_sidecars.unwrap_or(true),
+        move |stage| {
+            let _ = app_clone.emit(
+                "foliomind://event",
+                models::LiveEventPayload {
+                    kind: "stage".to_string(),
+                    message: stage.to_string(),
+                    timestamp: chrono::Local::now().format("%H:%M:%S").to_string(),
+                },
+            );
+        },
+    )
+    .await
+    .map_err(|e| e.to_string())?;
+
+    let _ = app.emit(
+        "foliomind://event",
+        models::LiveEventPayload {
+            kind: "index_done".to_string(),
+            message: format!(
+                "已完成 {} 份文档简述识别，并写入 {} 个目录 DNA 索引文件",
+                res.newly_analyzed, res.sidecars_written
+            ),
+            timestamp: chrono::Local::now().format("%H:%M:%S").to_string(),
+        },
+    );
+    Ok(res)
+}
+
 fn show_main_window(app: &AppHandle) {
     if let Some(win) = app.get_webview_window("main") {
         let _ = win.unminimize();
@@ -299,12 +558,13 @@ pub fn run(start_minimized: bool) {
             let item_inbox = MenuItem::with_id(app, "inbox", "打开整理箱文件夹", true, None::<&str>)?;
             let item_atlas = MenuItem::with_id(app, "atlas", "同步 Obsidian 全景图谱", true, None::<&str>)?;
             let item_undo = MenuItem::with_id(app, "undo", "安全撤回最近一次整理", true, None::<&str>)?;
+            let item_update = MenuItem::with_id(app, "check_update", "检查软件更新", true, None::<&str>)?;
             let sep = PredefinedMenuItem::separator(app)?;
             let item_quit = MenuItem::with_id(app, "quit", "退出 FolioMind", true, None::<&str>)?;
 
             let menu = Menu::with_items(
                 app,
-                &[&item_open, &item_scan, &item_inbox, &item_atlas, &item_undo, &sep, &item_quit],
+                &[&item_open, &item_scan, &item_inbox, &item_atlas, &item_undo, &item_update, &sep, &item_quit],
             )?;
 
             let state_menu = shared_for_setup.clone();
@@ -359,6 +619,28 @@ pub fn run(start_minimized: bool) {
                             tauri::async_runtime::spawn(async move {
                                 let cfg = st.config.read().await.clone();
                                 let _ = tokio::task::spawn_blocking(move || organizer::undo_batch(&cfg, None, None)).await;
+                            });
+                        }
+                        "check_update" => {
+                            let app_h = app.clone();
+                            tauri::async_runtime::spawn(async move {
+                                let cfg = st.config.read().await.clone();
+                                let res = updater::check_for_updates(&cfg).await;
+                                let _ = app_h.emit("foliomind://update-available", res.clone());
+                                if res.has_update {
+                                    win_utils::notify_toast(
+                                        &format!("FolioMind 发现新版本 v{}", res.latest_version),
+                                        &res.message,
+                                        "请打开「引擎设置 → 智能软件更新」一键升级",
+                                    );
+                                    show_main_window(&app_h);
+                                } else {
+                                    win_utils::notify_toast(
+                                        "FolioMind 更新检查",
+                                        &res.message,
+                                        &format!("当前版本 v{}", res.current_version),
+                                    );
+                                }
                             });
                         }
                         "quit" => {
@@ -426,6 +708,19 @@ pub fn run(start_minimized: bool) {
             get_self_mcp_info_cmd,
             register_self_mcp_to_client_cmd,
             self_test_mcp_server_cmd,
+            get_app_version_cmd,
+            check_update_cmd,
+            download_and_apply_update_cmd,
+            skip_update_version_cmd,
+            list_saved_websites_cmd,
+            clip_website_cmd,
+            reanalyze_website_cmd,
+            update_website_cmd,
+            delete_website_cmd,
+            smart_find_files_cmd,
+            inspect_file_cmd,
+            get_folder_dna_cmd,
+            index_vault_briefs_cmd,
         ])
         .run(tauri::generate_context!())
         .expect("error while running FolioMind");

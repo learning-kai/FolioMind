@@ -1,5 +1,8 @@
-use crate::models::AppConfig;
+use crate::dedup::norm_path_key;
+use crate::file_intel::{is_sidecar_or_system_file, load_knowledge_map};
+use crate::models::{AppConfig, KnowledgeEntry};
 use regex::Regex;
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
 use walkdir::WalkDir;
@@ -21,36 +24,62 @@ const SKIP_DIRS: &[&str] = &[
     ".cache",
 ];
 
-fn sample_files_hint(dir: &Path) -> String {
+fn sample_files_hint(dir: &Path, knowledge: &BTreeMap<String, KnowledgeEntry>) -> String {
     let Ok(rd) = fs::read_dir(dir) else {
         return String::new();
     };
-    let mut names: Vec<String> = rd
+    let mut files: Vec<(String, std::path::PathBuf)> = rd
         .flatten()
         .filter(|e| e.file_type().map(|t| t.is_file()).unwrap_or(false))
-        .map(|e| e.file_name().to_string_lossy().to_string())
-        .filter(|n| {
-            let low = n.to_lowercase();
-            !n.starts_with('.')
-                && !n.starts_with("~$")
-                && low != "desktop.ini"
-                && low != "thumbs.db"
+        .filter_map(|e| {
+            let n = e.file_name().to_string_lossy().to_string();
+            if is_sidecar_or_system_file(&n) {
+                None
+            } else {
+                Some((n, e.path()))
+            }
         })
         .collect();
-    names.sort();
-    if names.is_empty() {
+    files.sort_by(|a, b| a.0.cmp(&b.0));
+    if files.is_empty() {
         return String::new();
     }
-    let head = names.iter().take(2).cloned().collect::<Vec<_>>().join(", ");
-    let more = if names.len() > 2 {
-        format!(" 等{}件", names.len())
+    let mut brief_tags: Vec<String> = Vec::new();
+    for (_, p) in &files {
+        if let Some(ent) = knowledge.get(&norm_path_key(p)) {
+            for t in &ent.tags {
+                if !brief_tags.contains(t) && brief_tags.len() < 3 {
+                    brief_tags.push(t.clone());
+                }
+            }
+        }
+    }
+    let head = files
+        .iter()
+        .take(2)
+        .map(|(n, _)| n.clone())
+        .collect::<Vec<_>>()
+        .join(", ");
+    let more = if files.len() > 2 {
+        format!(" 等{}件", files.len())
     } else {
         String::new()
     };
-    format!(" [已有: {head}{more}]")
+    let tag_hint = if brief_tags.is_empty() {
+        String::new()
+    } else {
+        format!(" | 简述主题: {}", brief_tags.join("/"))
+    };
+    format!(" [已有: {head}{more}{tag_hint}]")
 }
 
-fn walk_dna(root: &Path, prefix: &str, max_depth: usize, max_dirs: usize) -> Vec<String> {
+fn walk_dna(
+    root: &Path,
+    prefix: &str,
+    max_depth: usize,
+    max_dirs: usize,
+    knowledge: &BTreeMap<String, KnowledgeEntry>,
+) -> Vec<String> {
     if !root.exists() {
         return Vec::new();
     }
@@ -83,7 +112,7 @@ fn walk_dna(root: &Path, prefix: &str, max_depth: usize, max_dirs: usize) -> Vec
         } else {
             format!("{prefix}\\{rel}")
         };
-        let hint = sample_files_hint(entry.path());
+        let hint = sample_files_hint(entry.path(), knowledge);
         lines.push(format!("- {full_rel}{hint}"));
     }
     lines
@@ -98,6 +127,7 @@ pub fn build_focused_folder_dna(
 ) -> (Vec<String>, Vec<String>) {
     let batch_blob = batch_texts.join(" ").to_lowercase();
     let token_re = Regex::new(r"[\u4e00-\u9fff]{2,}|[a-z0-9]{3,}").unwrap();
+    let knowledge = load_knowledge_map();
 
     let sync_root = Path::new(&cfg.sync_root);
     let uni_root = sync_root.join(&cfg.university_subdir);
@@ -147,7 +177,7 @@ pub fn build_focused_folder_dna(
                                 .unwrap_or(entry.path())
                                 .to_string_lossy()
                                 .replace('/', "\\");
-                            let hint = sample_files_hint(entry.path());
+                            let hint = sample_files_hint(entry.path(), &knowledge);
                             sync_dna.push(format!("- {sub_prefix}\\{rel}{hint}"));
                             matched += 1;
                             if matched >= 8 {
@@ -156,8 +186,8 @@ pub fn build_focused_folder_dna(
                         }
                     }
                 } else {
-                    sync_dna.push(format!("- {sub_prefix}{}", sample_files_hint(&sub_path)));
-                    sync_dna.extend(walk_dna(&sub_path, &sub_prefix, 2, 25));
+                    sync_dna.push(format!("- {sub_prefix}{}", sample_files_hint(&sub_path, &knowledge)));
+                    sync_dna.extend(walk_dna(&sub_path, &sub_prefix, 2, 25, &knowledge));
                 }
             }
         }
@@ -167,14 +197,14 @@ pub fn build_focused_folder_dna(
         sync_dna.push(format!(
             "- {}{}",
             cfg.daily_subdir,
-            sample_files_hint(&daily_root)
+            sample_files_hint(&daily_root, &knowledge)
         ));
-        sync_dna.extend(walk_dna(&daily_root, &cfg.daily_subdir, 2, 25));
+        sync_dna.extend(walk_dna(&daily_root, &cfg.daily_subdir, 2, 25, &knowledge));
     }
 
     // Cap sync DNA neatly to keep 27B prompt sharp (~1,800-2,400 tokens)
     sync_dna.truncate(95);
 
-    let proj_dna = walk_dna(proj_root, "", 2, 35);
+    let proj_dna = walk_dna(proj_root, "", 2, 35, &knowledge);
     (sync_dna, proj_dna)
 }
