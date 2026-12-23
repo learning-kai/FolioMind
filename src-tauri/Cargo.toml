@@ -1,6 +1,6 @@
 [package]
 name = "foliomind"
-version = "1.0.0"
+version = "1.1.0"
 description = "FolioMind (智匣) — Local-First Rust + AI Chief-of-Staff Personal File & Knowledge Archivist"
 authors = ["learning-kai"]
 license = "MIT"

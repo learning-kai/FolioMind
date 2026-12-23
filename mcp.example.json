@@ -1,0 +1,30 @@
+{
+  "servers": [
+    {
+      "id": "filesystem-example",
+      "name": "Local Filesystem (Example)",
+      "transport": "stdio",
+      "enabled": false,
+      "command": "npx",
+      "args": ["-y", "@modelcontextprotocol/server-filesystem", "D:\\Documents"],
+      "env": {},
+      "url": "",
+      "headers": {},
+      "description": "Read and search files in an allowed directory via official MCP filesystem server"
+    },
+    {
+      "id": "remote-http-example",
+      "name": "Remote Streamable HTTP MCP (Example)",
+      "transport": "http",
+      "enabled": false,
+      "command": "",
+      "args": [],
+      "env": {},
+      "url": "https://example.com/mcp",
+      "headers": {
+        "Authorization": "Bearer YOUR_TOKEN_HERE"
+      },
+      "description": "Connect to any remote Streamable HTTP or SSE MCP endpoint"
+    }
+  ]
+}

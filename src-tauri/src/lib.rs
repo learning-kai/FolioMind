@@ -3,6 +3,8 @@ pub mod config;
 pub mod dedup;
 pub mod dna;
 pub mod extractor;
+pub mod mcp;
+pub mod mcp_server;
 pub mod models;
 pub mod ollama;
 pub mod organizer;
@@ -214,6 +216,55 @@ fn install_sendto_cmd() -> Result<String, String> {
     win_utils::install_sendto_shortcut().map_err(|e| e.to_string())
 }
 
+#[tauri::command]
+fn list_mcp_servers_cmd() -> Result<Vec<mcp::McpServerConfig>, String> {
+    Ok(mcp::load_servers())
+}
+
+#[tauri::command]
+fn upsert_mcp_server_cmd(server: mcp::McpServerConfig) -> Result<Vec<mcp::McpServerConfig>, String> {
+    mcp::upsert_server(server).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn delete_mcp_server_cmd(server_id: String) -> Result<Vec<mcp::McpServerConfig>, String> {
+    mcp::delete_server(&server_id).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn import_mcp_json_cmd(raw_json: String) -> Result<(usize, Vec<mcp::McpServerConfig>), String> {
+    mcp::import_from_json(&raw_json).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn probe_mcp_server_cmd(server_id: String) -> Result<mcp::McpProbeResult, String> {
+    Ok(mcp::probe_server(&server_id).await)
+}
+
+#[tauri::command]
+async fn call_mcp_tool_cmd(
+    server_id: String,
+    tool_name: String,
+    arguments: serde_json::Value,
+) -> Result<mcp::McpToolCallResult, String> {
+    Ok(mcp::call_tool(&server_id, &tool_name, arguments).await)
+}
+
+#[tauri::command]
+fn get_self_mcp_info_cmd() -> Result<mcp_server::SelfMcpInfo, String> {
+    Ok(mcp_server::get_self_mcp_info())
+}
+
+#[tauri::command]
+fn register_self_mcp_to_client_cmd(client_id: String) -> Result<String, String> {
+    mcp_server::register_into_client(&client_id).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn self_test_mcp_server_cmd() -> Result<mcp::McpProbeResult, String> {
+    Ok(mcp::probe_self_mcp_server().await)
+}
+
 fn show_main_window(app: &AppHandle) {
     if let Some(win) = app.get_webview_window("main") {
         let _ = win.unminimize();
@@ -366,6 +417,15 @@ pub fn run(start_minimized: bool) {
             open_path_cmd,
             set_autostart_cmd,
             install_sendto_cmd,
+            list_mcp_servers_cmd,
+            upsert_mcp_server_cmd,
+            delete_mcp_server_cmd,
+            import_mcp_json_cmd,
+            probe_mcp_server_cmd,
+            call_mcp_tool_cmd,
+            get_self_mcp_info_cmd,
+            register_self_mcp_to_client_cmd,
+            self_test_mcp_server_cmd,
         ])
         .run(tauri::generate_context!())
         .expect("error while running FolioMind");

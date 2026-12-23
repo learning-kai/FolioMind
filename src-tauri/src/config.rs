@@ -47,6 +47,10 @@ pub fn watcher_state_path() -> PathBuf {
     app_data_dir().join("watcher_state.json")
 }
 
+pub fn mcp_servers_path() -> PathBuf {
+    app_data_dir().join("mcp_servers.json")
+}
+
 pub fn rules_path(cfg: &AppConfig) -> PathBuf {
     PathBuf::from(&cfg.inbox_dir).join("00_整理规则与记忆.md")
 }

@@ -40,6 +40,7 @@ Most local "AI file sorters" suffer from four fatal flaws:
   5. **Edge / Chrome Bookmarks Auto-Sync** (deduplicated Markdown export)
 - **🗺️ Living Obsidian Knowledge Atlas**: Automatically maintains a navigable Overview Note, Visual `.canvas` Board, and AI Activity Feed with inline summaries, `#tags`, and clickable `file:///` links.
 - **⏪ Anti-Regrab Safe Undo + Self-Learning Memory**: Restores undone batches to a protected folder (`_已撤回_编辑规则后拖出重试`) so the watcher never re-grabs them immediately, and appends your one-sentence correction directly into your permanent rules memory.
+- **🔌 Built-in Native MCP Server (`FolioMind.exe --mcp`)**: Acts as a zero-dependency pure-Rust JSON-RPC 2.0 Stdio MCP server exposing 10 tools (`foliomind_status`, `foliomind_list_inbox`, `foliomind_dispatch_to_inbox`, `foliomind_organize_now`, `foliomind_search_history`, `foliomind_undo_batch`, `foliomind_get_rules`, `foliomind_append_rule`, `foliomind_sync_obsidian_atlas`, `foliomind_sync_bookmarks`) so Antigravity, Claude Desktop, Cursor, or Cherry Studio can control FolioMind directly — with 1-click client registration & external MCP registry inside the UI.
 
 ---
 

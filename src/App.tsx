@@ -13,6 +13,7 @@ import { CommandDesk } from "./components/CommandDesk";
 import { RulesEditor } from "./components/RulesEditor";
 import { ActivityLedger } from "./components/ActivityLedger";
 import { AtlasPanel } from "./components/AtlasPanel";
+import { McpPanel } from "./components/McpPanel";
 import { SettingsPanel } from "./components/SettingsPanel";
 
 export default function App() {
@@ -206,6 +207,7 @@ export default function App() {
         {activeTab === "atlas" && (
           <AtlasPanel config={config} stats={stats} onNotify={notify} />
         )}
+        {activeTab === "mcp" && <McpPanel config={config} onNotify={notify} />}
         {activeTab === "settings" && (
           <SettingsPanel
             config={config}

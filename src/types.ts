@@ -95,4 +95,66 @@ export interface LiveEventPayload {
   timestamp: string;
 }
 
-export type NavTab = "desk" | "rules" | "ledger" | "atlas" | "settings";
+export interface McpServerConfig {
+  id: string;
+  name: string;
+  transport: "stdio" | "http" | string;
+  enabled: boolean;
+  command: string;
+  args: string[];
+  env: Record<string, string>;
+  url: string;
+  headers: Record<string, string>;
+  description: string;
+}
+
+export interface McpToolInfo {
+  server_id: string;
+  server_name: string;
+  name: string;
+  description: string;
+  input_schema: Record<string, unknown>;
+}
+
+export interface McpProbeResult {
+  server_id: string;
+  ok: boolean;
+  latency_ms: number;
+  server_info: string;
+  tools: McpToolInfo[];
+  error?: string | null;
+}
+
+export interface McpToolCallResult {
+  ok: boolean;
+  server_id: string;
+  tool_name: string;
+  latency_ms: number;
+  content_text: string;
+  raw: unknown;
+  error?: string | null;
+}
+
+export interface ExposedToolSpec {
+  name: string;
+  description: string;
+  input_schema: Record<string, unknown>;
+}
+
+export interface DetectedMcpClient {
+  id: string;
+  label: string;
+  config_path: string;
+  exists: boolean;
+  registered: boolean;
+}
+
+export interface SelfMcpInfo {
+  exe_path: string;
+  args: string[];
+  json_snippet: string;
+  tools: ExposedToolSpec[];
+  clients: DetectedMcpClient[];
+}
+
+export type NavTab = "desk" | "rules" | "ledger" | "atlas" | "mcp" | "settings";

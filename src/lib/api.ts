@@ -6,9 +6,13 @@ import type {
   AppConfig,
   AtlasSyncResult,
   LiveEventPayload,
+  McpProbeResult,
+  McpServerConfig,
+  McpToolCallResult,
   MoveRecord,
   OllamaStatus,
   PillarStats,
+  SelfMcpInfo,
   UndoResult,
   WatcherRuntimeStatus,
 } from "../types";
@@ -40,6 +44,27 @@ export const api = {
   setAutostart: (enabled: boolean) =>
     invoke<boolean>("set_autostart_cmd", { enabled }),
   installSendTo: () => invoke<string>("install_sendto_cmd"),
+
+  // MCP Hub APIs
+  listMcpServers: () => invoke<McpServerConfig[]>("list_mcp_servers_cmd"),
+  upsertMcpServer: (server: McpServerConfig) =>
+    invoke<McpServerConfig[]>("upsert_mcp_server_cmd", { server }),
+  deleteMcpServer: (serverId: string) =>
+    invoke<McpServerConfig[]>("delete_mcp_server_cmd", { serverId }),
+  importMcpJson: (rawJson: string) =>
+    invoke<[number, McpServerConfig[]]>("import_mcp_json_cmd", { rawJson }),
+  probeMcpServer: (serverId: string) =>
+    invoke<McpProbeResult>("probe_mcp_server_cmd", { serverId }),
+  callMcpTool: (serverId: string, toolName: string, args: unknown) =>
+    invoke<McpToolCallResult>("call_mcp_tool_cmd", {
+      serverId,
+      toolName,
+      arguments: args,
+    }),
+  getSelfMcpInfo: () => invoke<SelfMcpInfo>("get_self_mcp_info_cmd"),
+  registerSelfMcpToClient: (clientId: string) =>
+    invoke<string>("register_self_mcp_to_client_cmd", { clientId }),
+  selfTestMcpServer: () => invoke<McpProbeResult>("self_test_mcp_server_cmd"),
 
   pickDirectory: async (defaultPath?: string): Promise<string | null> => {
     const res = await open({
