@@ -13,12 +13,13 @@ pub mod organizer;
 pub mod updater;
 pub mod watcher;
 pub mod web_clipper;
+pub mod webdav_sync;
 pub mod win_utils;
 
 use crate::models::{
     AppConfig, AtlasSyncResult, FileSearchResponse, FolderDnaReport, KnowledgeEntry, MoveRecord,
     OllamaStatus, PillarStats, SavedWebsite, UndoResult, UpdateApplyResult, UpdateCheckResult,
-    VaultIndexResult, WatcherRuntimeStatus,
+    VaultIndexResult, WatcherRuntimeStatus, WebDavSyncStatus,
 };
 use crate::watcher::SharedState;
 use std::sync::Arc;
@@ -353,6 +354,7 @@ async fn clip_website_cmd(
             timestamp: chrono::Local::now().format("%H:%M:%S").to_string(),
         },
     );
+    webdav_sync::trigger_background_sync(app, cfg);
     Ok(saved)
 }
 
@@ -385,11 +387,13 @@ async fn reanalyze_website_cmd(
             timestamp: chrono::Local::now().format("%H:%M:%S").to_string(),
         },
     );
+    webdav_sync::trigger_background_sync(app, cfg);
     Ok(updated)
 }
 
 #[tauri::command]
 async fn update_website_cmd(
+    app: AppHandle,
     id: String,
     user_note: String,
     category: String,
@@ -397,23 +401,60 @@ async fn update_website_cmd(
     state: State<'_, Arc<SharedState>>,
 ) -> Result<SavedWebsite, String> {
     let cfg = state.config.read().await.clone();
-    tokio::task::spawn_blocking(move || {
+    let cfg_sync = cfg.clone();
+    let updated = tokio::task::spawn_blocking(move || {
         web_clipper::update_website_metadata(&cfg, &id, user_note, category, tags)
     })
     .await
     .map_err(|e| e.to_string())?
-    .map_err(|e| e.to_string())
+    .map_err(|e| e.to_string())?;
+    webdav_sync::trigger_background_sync(app, cfg_sync);
+    Ok(updated)
 }
 
 #[tauri::command]
 async fn delete_website_cmd(
+    app: AppHandle,
     id: String,
     state: State<'_, Arc<SharedState>>,
 ) -> Result<Vec<SavedWebsite>, String> {
     let cfg = state.config.read().await.clone();
-    tokio::task::spawn_blocking(move || web_clipper::delete_website(&cfg, &id))
+    let cfg_sync = cfg.clone();
+    let next = tokio::task::spawn_blocking(move || web_clipper::delete_website(&cfg, &id))
         .await
         .map_err(|e| e.to_string())?
+        .map_err(|e| e.to_string())?;
+    webdav_sync::trigger_background_sync(app, cfg_sync);
+    Ok(next)
+}
+
+#[tauri::command]
+async fn get_webdav_sync_status_cmd(
+    state: State<'_, Arc<SharedState>>,
+) -> Result<WebDavSyncStatus, String> {
+    let cfg = state.config.read().await.clone();
+    Ok(webdav_sync::get_sync_status(&cfg))
+}
+
+#[tauri::command]
+async fn test_webdav_connection_cmd(
+    url: String,
+    username: String,
+    password: String,
+) -> Result<String, String> {
+    webdav_sync::test_webdav_connection(&url, &username, &password)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn sync_web_vault_now_cmd(
+    app: AppHandle,
+    state: State<'_, Arc<SharedState>>,
+) -> Result<WebDavSyncStatus, String> {
+    let cfg = state.config.read().await.clone();
+    webdav_sync::sync_web_vault(&cfg, Some(&app))
+        .await
         .map_err(|e| e.to_string())
 }
 
@@ -734,6 +775,17 @@ pub fn run(start_minimized: bool) {
             // Start the local Edge/Chrome Web Vault extension HTTP bridge (127.0.0.1:41937)
             browser_bridge::spawn_bridge_server(app.handle().clone(), shared_for_setup.clone());
 
+            // Auto-pull and merge Web Vault from WebDAV on startup (non-blocking)
+            {
+                let app_sync = app.handle().clone();
+                let st_sync = shared_for_setup.clone();
+                tauri::async_runtime::spawn(async move {
+                    tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+                    let cfg = st_sync.config.read().await.clone();
+                    webdav_sync::trigger_background_sync(app_sync, cfg);
+                });
+            }
+
             // Start the unified 5-in-1 Tokio background watcher daemon
             watcher::spawn_background_daemon(app.handle().clone(), shared_for_setup);
             Ok(())
@@ -792,6 +844,9 @@ pub fn run(start_minimized: bool) {
             index_vault_briefs_cmd,
             get_browser_extension_info_cmd,
             open_browser_extension_folder_cmd,
+            get_webdav_sync_status_cmd,
+            test_webdav_connection_cmd,
+            sync_web_vault_now_cmd,
         ])
         .run(tauri::generate_context!())
         .expect("error while running FolioMind");

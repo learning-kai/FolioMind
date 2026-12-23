@@ -26,6 +26,7 @@ pub fn spawn_bridge_server(app: AppHandle, state: Arc<SharedState>) {
         loop {
             match listener.accept().await {
                 Ok((stream, _peer)) => {
+                    let _ = stream.set_nodelay(true);
                     let app_h = app.clone();
                     let st = state.clone();
                     tokio::spawn(async move {
@@ -168,12 +169,17 @@ async fn handle_connection(
                     if q.is_empty() {
                         return true;
                     }
-                    it.title.to_lowercase().contains(&q)
-                        || it.domain.to_lowercase().contains(&q)
-                        || it.summary.to_lowercase().contains(&q)
-                        || it.category.to_lowercase().contains(&q)
-                        || it.user_note.to_lowercase().contains(&q)
-                        || it.tags.iter().any(|t| t.to_lowercase().contains(&q))
+                    contains_icase(&it.title, &q)
+                        || contains_icase(&it.domain, &q)
+                        || contains_icase(&it.site_positioning, &q)
+                        || contains_icase(&it.target_audience, &q)
+                        || contains_icase(&it.pricing_model, &q)
+                        || contains_icase(&it.summary, &q)
+                        || contains_icase(&it.category, &q)
+                        || contains_icase(&it.user_note, &q)
+                        || it.core_features.iter().any(|f| contains_icase(f, &q))
+                        || it.use_cases.iter().any(|u| contains_icase(u, &q))
+                        || it.tags.iter().any(|t| contains_icase(t, &q))
                 })
                 .take(limit)
                 .collect();
@@ -196,6 +202,7 @@ async fn handle_connection(
                     match web_clipper::clip_website_from_browser(&cfg, input).await {
                         Ok(saved) => {
                             let _ = app.emit("foliomind://web-clipped", saved.clone());
+                            crate::webdav_sync::trigger_background_sync(app.clone(), cfg.clone());
                             let toast_title = saved.title.clone();
                             let toast_sub = format!("{} · {}", saved.category, saved.domain);
                             write_json(
@@ -261,6 +268,24 @@ async fn handle_connection(
     }
 
     Ok(())
+}
+
+/// Zero-allocation ASCII case-insensitive substring check; falls back to Unicode only when needed.
+fn contains_icase(haystack: &str, needle_lower: &str) -> bool {
+    if needle_lower.is_empty() {
+        return true;
+    }
+    if haystack.len() < needle_lower.len() {
+        return false;
+    }
+    if haystack.is_ascii() && needle_lower.is_ascii() {
+        let hb = haystack.as_bytes();
+        let nb = needle_lower.as_bytes();
+        return hb
+            .windows(nb.len())
+            .any(|w| w.iter().zip(nb).all(|(a, b)| a.to_ascii_lowercase() == *b));
+    }
+    haystack.to_lowercase().contains(needle_lower)
 }
 
 fn find_header_end(buf: &[u8]) -> Option<usize> {

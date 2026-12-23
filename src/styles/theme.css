@@ -1012,6 +1012,8 @@ body::before {
 
 .web-item-card {
   padding: 16px 18px;
+  content-visibility: auto;
+  contain-intrinsic-size: 0 220px;
 }
 
 .web-item-header {

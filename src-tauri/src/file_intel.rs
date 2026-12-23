@@ -1125,16 +1125,21 @@ pub fn search_saved_websites(
     for site in sites.iter() {
         let title_low = site.title.to_lowercase();
         let meta_low = format!(
-            "{} {} {} {} {}",
+            "{} {} {} {} {} {} {}",
             site.category,
             site.site_type,
             site.domain,
             site.tags.join(" "),
-            site.user_note
+            site.user_note,
+            site.target_audience,
+            site.pricing_model
         )
         .to_lowercase();
         let body_low = format!(
-            "{} {} {}",
+            "{} {} {} {} {} {}",
+            site.site_positioning,
+            site.core_features.join(" "),
+            site.use_cases.join(" "),
             site.summary,
             site.key_points.join(" "),
             site.content_excerpt

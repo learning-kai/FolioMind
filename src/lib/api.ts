@@ -23,6 +23,7 @@ import type {
   UpdateProgressPayload,
   VaultIndexResult,
   WatcherRuntimeStatus,
+  WebDavSyncStatus,
 } from "../types";
 
 export const api = {
@@ -160,11 +161,24 @@ export const api = {
   openBrowserExtensionFolder: () =>
     invoke<string>("open_browser_extension_folder_cmd"),
 
+  getWebDavSyncStatus: () =>
+    invoke<WebDavSyncStatus>("get_webdav_sync_status_cmd"),
+  testWebDavConnection: (url: string, username: string, password: string) =>
+    invoke<string>("test_webdav_connection_cmd", { url, username, password }),
+  syncWebVaultNow: () =>
+    invoke<WebDavSyncStatus>("sync_web_vault_now_cmd"),
+
   onLiveEvent: (cb: (ev: LiveEventPayload) => void): Promise<UnlistenFn> =>
     listen<LiveEventPayload>("foliomind://event", (e) => cb(e.payload)),
 
   onWebClipped: (cb: (item: SavedWebsite) => void): Promise<UnlistenFn> =>
     listen<SavedWebsite>("foliomind://web-clipped", (e) => cb(e.payload)),
+
+  onWebSyncStatus: (cb: (st: WebDavSyncStatus) => void): Promise<UnlistenFn> =>
+    listen<WebDavSyncStatus>("foliomind://web-sync-status", (e) => cb(e.payload)),
+
+  onWebVaultUpdated: (cb: (count: number) => void): Promise<UnlistenFn> =>
+    listen<number>("foliomind://web-vault-updated", (e) => cb(e.payload)),
 
   onNavigate: (cb: (tab: string) => void): Promise<UnlistenFn> =>
     listen<string>("foliomind://navigate", (e) => cb(e.payload)),

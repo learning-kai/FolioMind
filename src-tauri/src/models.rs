@@ -38,6 +38,16 @@ pub struct AppConfig {
     pub update_mirror_prefix: String,
     #[serde(default)]
     pub skipped_update_version: String,
+    #[serde(default)]
+    pub webdav_enabled: bool,
+    #[serde(default)]
+    pub webdav_url: String,
+    #[serde(default)]
+    pub webdav_username: String,
+    #[serde(default)]
+    pub webdav_password: String,
+    #[serde(default = "default_true")]
+    pub webdav_auto_sync: bool,
 }
 
 fn default_true() -> bool {
@@ -96,8 +106,28 @@ impl Default for AppConfig {
             update_repo: default_update_repo(),
             update_mirror_prefix: String::new(),
             skipped_update_version: String::new(),
+            webdav_enabled: false,
+            webdav_url: String::new(),
+            webdav_username: String::new(),
+            webdav_password: String::new(),
+            webdav_auto_sync: true,
         }
     }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct WebDavSyncStatus {
+    pub enabled: bool,
+    pub auto_sync: bool,
+    pub configured: bool,
+    pub state: String,
+    pub last_sync_at: Option<String>,
+    pub last_message: String,
+    pub local_count: usize,
+    pub remote_count: usize,
+    pub pulled: usize,
+    pub pushed: usize,
+    pub deleted: usize,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -441,4 +471,16 @@ pub struct SavedWebsite {
     pub markdown_path: Option<String>,
     pub saved_at: String,
     pub updated_at: String,
+    #[serde(default)]
+    pub site_positioning: String,
+    #[serde(default)]
+    pub core_features: Vec<String>,
+    #[serde(default)]
+    pub target_audience: String,
+    #[serde(default)]
+    pub pricing_model: String,
+    #[serde(default)]
+    pub use_cases: Vec<String>,
+    #[serde(default)]
+    pub explored_pages: Vec<String>,
 }

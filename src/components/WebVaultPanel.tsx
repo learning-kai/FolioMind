@@ -5,9 +5,13 @@ import {
   ChevronDown,
   ChevronUp,
   Clock,
+  Cloud,
+  CloudOff,
   Cpu,
   Edit3,
   ExternalLink,
+  Eye,
+  EyeOff,
   FileText,
   FolderOpen,
   Globe,
@@ -21,7 +25,7 @@ import {
   Trash2,
   X,
 } from "lucide-react";
-import type { SavedWebsite } from "../types";
+import type { AppConfig, SavedWebsite, WebDavSyncStatus } from "../types";
 import { api } from "../lib/api";
 
 interface WebVaultPanelProps {
@@ -38,8 +42,18 @@ export const WebVaultPanel: React.FC<WebVaultPanelProps> = ({ liveStage, onNotif
   const [reanalyzingId, setReanalyzingId] = useState<string | null>(null);
 
   const [searchQuery, setSearchQuery] = useState("");
+  const [debouncedSearch, setDebouncedSearch] = useState("");
   const [selectedCategory, setSelectedCategory] = useState<string>("全部");
   const [selectedType, setSelectedType] = useState<string>("全部");
+
+  useEffect(() => {
+    if (!searchQuery.trim()) {
+      setDebouncedSearch("");
+      return;
+    }
+    const timer = window.setTimeout(() => setDebouncedSearch(searchQuery), 100);
+    return () => window.clearTimeout(timer);
+  }, [searchQuery]);
 
   const [expandedIds, setExpandedIds] = useState<Record<string, boolean>>({});
   const [editingId, setEditingId] = useState<string | null>(null);
@@ -49,6 +63,19 @@ export const WebVaultPanel: React.FC<WebVaultPanelProps> = ({ liveStage, onNotif
   const [savingEdit, setSavingEdit] = useState(false);
   const [extGuideOpen, setExtGuideOpen] = useState(false);
   const [extInfo, setExtInfo] = useState<{ endpoint: string; extension_dir: string } | null>(null);
+
+  // WebDAV Cloud Sync state
+  const [syncPanelOpen, setSyncPanelOpen] = useState(false);
+  const [syncStatus, setSyncStatus] = useState<WebDavSyncStatus | null>(null);
+  const [cfgCache, setCfgCache] = useState<AppConfig | null>(null);
+  const [davEnabled, setDavEnabled] = useState(false);
+  const [davAutoSync, setDavAutoSync] = useState(true);
+  const [davUrl, setDavUrl] = useState("");
+  const [davUser, setDavUser] = useState("");
+  const [davPass, setDavPass] = useState("");
+  const [showDavPass, setShowDavPass] = useState(false);
+  const [davTesting, setDavTesting] = useState(false);
+  const [davSyncing, setDavSyncing] = useState(false);
 
   const loadList = async () => {
     setLoading(true);
@@ -68,17 +95,51 @@ export const WebVaultPanel: React.FC<WebVaultPanelProps> = ({ liveStage, onNotif
       .getBrowserExtensionInfo()
       .then((info) => setExtInfo({ endpoint: info.endpoint, extension_dir: info.extension_dir }))
       .catch(() => {});
-    let unlisten: (() => void) | undefined;
+    api
+      .getConfig()
+      .then((cfg) => {
+        setCfgCache(cfg);
+        setDavEnabled(Boolean(cfg.webdav_enabled));
+        setDavAutoSync(cfg.webdav_auto_sync !== false);
+        setDavUrl(cfg.webdav_url || "");
+        setDavUser(cfg.webdav_username || "");
+        setDavPass(cfg.webdav_password || "");
+      })
+      .catch(() => {});
+    api
+      .getWebDavSyncStatus()
+      .then(setSyncStatus)
+      .catch(() => {});
+
+    let unlistenClip: (() => void) | undefined;
+    let unlistenSync: (() => void) | undefined;
+    let unlistenUpdated: (() => void) | undefined;
     api
       .onWebClipped((saved) => {
         setItems((prev) => [saved, ...prev.filter((x) => x.id !== saved.id)]);
         onNotify(`浏览器插件已收录：${saved.title}`);
       })
       .then((fn) => {
-        unlisten = fn;
+        unlistenClip = fn;
+      });
+    api
+      .onWebSyncStatus((st) => {
+        setSyncStatus(st);
+      })
+      .then((fn) => {
+        unlistenSync = fn;
+      });
+    api
+      .onWebVaultUpdated(() => {
+        loadList();
+      })
+      .then((fn) => {
+        unlistenUpdated = fn;
       });
     return () => {
-      unlisten?.();
+      unlistenClip?.();
+      unlistenSync?.();
+      unlistenUpdated?.();
     };
   }, []);
 
@@ -107,9 +168,14 @@ export const WebVaultPanel: React.FC<WebVaultPanelProps> = ({ liveStage, onNotif
           it.title,
           it.domain,
           it.summary,
+          it.site_positioning || "",
+          it.target_audience || "",
+          it.pricing_model || "",
           it.user_note,
           it.category,
           it.site_type,
+          ...(it.core_features || []),
+          ...(it.use_cases || []),
           ...it.tags,
           ...it.key_points,
         ]
@@ -121,14 +187,14 @@ export const WebVaultPanel: React.FC<WebVaultPanelProps> = ({ liveStage, onNotif
   }, [items]);
 
   const filteredItems = useMemo(() => {
-    const q = searchQuery.trim().toLowerCase();
+    const q = debouncedSearch.trim().toLowerCase();
     return items.filter((it) => {
       if (selectedCategory !== "全部" && it.category !== selectedCategory) return false;
       if (selectedType !== "全部" && it.site_type !== selectedType) return false;
       if (!q) return true;
       return (searchHaystacks.get(it.id) || "").includes(q);
     });
-  }, [items, searchHaystacks, searchQuery, selectedCategory, selectedType]);
+  }, [items, searchHaystacks, debouncedSearch, selectedCategory, selectedType]);
 
   const aiAnalyzedCount = useMemo(
     () => items.filter((it) => it.ai_analyzed).length,
@@ -221,6 +287,86 @@ export const WebVaultPanel: React.FC<WebVaultPanelProps> = ({ liveStage, onNotif
     setExpandedIds((prev) => ({ ...prev, [id]: !prev[id] }));
   };
 
+  const handleSaveAndTestWebDav = async () => {
+    if (!davUrl.trim() || !davUser.trim() || !davPass.trim()) {
+      onNotify("请先填写完整的 WebDAV 地址、账号与应用密码");
+      return;
+    }
+    setDavTesting(true);
+    try {
+      const testMsg = await api.testWebDavConnection(davUrl.trim(), davUser.trim(), davPass.trim());
+      const baseCfg = cfgCache || (await api.getConfig());
+      const nextCfg: AppConfig = {
+        ...baseCfg,
+        webdav_enabled: true,
+        webdav_auto_sync: davAutoSync,
+        webdav_url: davUrl.trim(),
+        webdav_username: davUser.trim(),
+        webdav_password: davPass.trim(),
+      };
+      const saved = await api.saveConfig(nextCfg);
+      setCfgCache(saved);
+      setDavEnabled(true);
+      onNotify(testMsg);
+      setDavSyncing(true);
+      try {
+        const st = await api.syncWebVaultNow();
+        setSyncStatus(st);
+        onNotify(st.last_message);
+      } finally {
+        setDavSyncing(false);
+      }
+    } catch (e) {
+      onNotify(`WebDAV 连接失败：${String(e)}`);
+    } finally {
+      setDavTesting(false);
+    }
+  };
+
+  const handleToggleWebDavEnabled = async (nextEnabled: boolean) => {
+    setDavEnabled(nextEnabled);
+    try {
+      const baseCfg = cfgCache || (await api.getConfig());
+      const saved = await api.saveConfig({
+        ...baseCfg,
+        webdav_enabled: nextEnabled,
+        webdav_auto_sync: davAutoSync,
+        webdav_url: davUrl.trim(),
+        webdav_username: davUser.trim(),
+        webdav_password: davPass.trim(),
+      });
+      setCfgCache(saved);
+      const st = await api.getWebDavSyncStatus();
+      setSyncStatus(st);
+      onNotify(nextEnabled ? "已开启 WebDAV 云端自动双向同步" : "已暂停 WebDAV 云端同步");
+    } catch (e) {
+      onNotify(`保存同步开关失败：${String(e)}`);
+    }
+  };
+
+  const handleSyncNow = async () => {
+    if (davSyncing) return;
+    setDavSyncing(true);
+    try {
+      const st = await api.syncWebVaultNow();
+      setSyncStatus(st);
+      await loadList();
+      onNotify(st.last_message);
+    } catch (e) {
+      onNotify(`云端同步失败：${String(e)}`);
+    } finally {
+      setDavSyncing(false);
+    }
+  };
+
+  const syncPillLabel = (() => {
+    if (davSyncing || syncStatus?.state === "syncing") return "云端同步中...";
+    if (syncStatus?.enabled && syncStatus?.configured) {
+      return syncStatus.state === "error" ? "云端同步异常" : "WebDAV 已同步";
+    }
+    return "云端同步";
+  })();
+
   return (
     <div>
       <header className="page-header">
@@ -236,7 +382,27 @@ export const WebVaultPanel: React.FC<WebVaultPanelProps> = ({ liveStage, onNotif
           </div>
           <button
             className="btn btn-sm"
-            onClick={() => setExtGuideOpen((v) => !v)}
+            onClick={() => {
+              setSyncPanelOpen((v) => !v);
+              setExtGuideOpen(false);
+            }}
+            title="配置 WebDAV 全自动双向云端同步（坚果云 / Alist / NAS）"
+          >
+            {davSyncing || syncStatus?.state === "syncing" ? (
+              <Loader2 size={13} className="spin-icon" />
+            ) : syncStatus?.enabled && syncStatus?.configured ? (
+              <Cloud size={13} color="var(--seal-red)" />
+            ) : (
+              <CloudOff size={13} />
+            )}
+            <span>{syncPillLabel}</span>
+          </button>
+          <button
+            className="btn btn-sm"
+            onClick={() => {
+              setExtGuideOpen((v) => !v);
+              setSyncPanelOpen(false);
+            }}
             title="安装 Edge / Chrome 网页智库浏览器插件"
           >
             <Puzzle size={13} />
@@ -248,6 +414,110 @@ export const WebVaultPanel: React.FC<WebVaultPanelProps> = ({ liveStage, onNotif
           </button>
         </div>
       </header>
+
+      {syncPanelOpen && (
+        <section className="card" style={{ marginBottom: 16, borderColor: "var(--seal-red)" }}>
+          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 10 }}>
+            <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+              <Cloud size={16} color="var(--seal-red)" />
+              <strong className="font-serif" style={{ fontSize: 15 }}>
+                WebDAV 全自动双向云端同步（坚果云 / Alist / Nextcloud / NAS 通用）
+              </strong>
+            </div>
+            <button className="btn btn-ghost btn-sm" onClick={() => setSyncPanelOpen(false)}>
+              <X size={14} />
+            </button>
+          </div>
+
+          <div style={{ fontSize: 12, color: "var(--ink-muted)", marginBottom: 10 }}>
+            支持任意标准 WebDAV 目录（例如坚果云「安全选项 → 第三方应用管理」生成的应用密码、Alist 或群晖 NAS），自动按修改时间增量合并与同步删除，绝不互相覆盖。
+          </div>
+
+          <div style={{ display: "grid", gridTemplateColumns: "1.6fr 1fr 1fr", gap: 8, marginBottom: 10 }}>
+            <input
+              className="text-input font-mono"
+              placeholder="WebDAV 目录地址（以 https:// 开头，末尾可加 /FolioMind/）"
+              value={davUrl}
+              onChange={(e) => setDavUrl(e.target.value)}
+            />
+            <input
+              className="text-input"
+              placeholder="账号 / 邮箱"
+              value={davUser}
+              onChange={(e) => setDavUser(e.target.value)}
+            />
+            <div style={{ position: "relative", display: "flex", alignItems: "center" }}>
+              <input
+                className="text-input"
+                style={{ width: "100%", paddingRight: 30 }}
+                type={showDavPass ? "text" : "password"}
+                placeholder="应用密码（非登录密码）"
+                value={davPass}
+                onChange={(e) => setDavPass(e.target.value)}
+              />
+              <button
+                type="button"
+                className="btn btn-ghost btn-sm"
+                style={{ position: "absolute", right: 2, padding: "2px 6px" }}
+                onClick={() => setShowDavPass((v) => !v)}
+                title={showDavPass ? "隐藏密码" : "显示密码"}
+              >
+                {showDavPass ? <EyeOff size={13} /> : <Eye size={13} />}
+              </button>
+            </div>
+          </div>
+
+          <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 10, flexWrap: "wrap" }}>
+            <div style={{ display: "flex", alignItems: "center", gap: 14, fontSize: 12.5 }}>
+              <label style={{ display: "inline-flex", alignItems: "center", gap: 6, cursor: "pointer" }}>
+                <input
+                  type="checkbox"
+                  checked={davEnabled}
+                  onChange={(e) => handleToggleWebDavEnabled(e.target.checked)}
+                />
+                <span>启用云端同步</span>
+              </label>
+              <label style={{ display: "inline-flex", alignItems: "center", gap: 6, cursor: "pointer" }}>
+                <input
+                  type="checkbox"
+                  checked={davAutoSync}
+                  onChange={(e) => setDavAutoSync(e.target.checked)}
+                />
+                <span>全自动双向同步（启动自动拉取 + 收藏/修改/删除自动上云）</span>
+              </label>
+            </div>
+            <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+              {davEnabled && syncStatus?.configured && (
+                <button
+                  type="button"
+                  className="btn btn-sm"
+                  onClick={handleSyncNow}
+                  disabled={davSyncing || davTesting}
+                >
+                  {davSyncing ? <Loader2 size={13} className="spin-icon" /> : <RefreshCw size={13} />}
+                  <span>立即双向同步</span>
+                </button>
+              )}
+              <button
+                type="button"
+                className="btn btn-primary btn-sm"
+                onClick={handleSaveAndTestWebDav}
+                disabled={davTesting || davSyncing}
+              >
+                {davTesting ? <Loader2 size={13} className="spin-icon" /> : <Check size={13} />}
+                <span>{davTesting ? "测试连接中..." : "测试连接并开启同步"}</span>
+              </button>
+            </div>
+          </div>
+
+          {syncStatus?.last_message && (
+            <div style={{ marginTop: 8, fontSize: 12, color: syncStatus.state === "error" ? "var(--seal-red)" : "var(--ink-muted)" }}>
+              状态：{syncStatus.last_message}
+              {syncStatus.last_sync_at ? `（上次同步：${syncStatus.last_sync_at}）` : ""}
+            </div>
+          )}
+        </section>
+      )}
 
       {extGuideOpen && (
         <section className="card" style={{ marginBottom: 16, borderColor: "var(--seal-red)" }}>
@@ -490,7 +760,7 @@ export const WebVaultPanel: React.FC<WebVaultPanelProps> = ({ liveStage, onNotif
                       className="btn btn-sm"
                       onClick={() => handleReanalyze(item)}
                       disabled={!!reanalyzingId}
-                      title="重新抓取网页并用本地 AI 识别内容"
+                      title="重新探测全站页面并用本地 AI 深化认知"
                     >
                       {isReanalyzing ? (
                         <Loader2 size={13} className="spin-icon" />
@@ -515,6 +785,148 @@ export const WebVaultPanel: React.FC<WebVaultPanelProps> = ({ liveStage, onNotif
                     </button>
                   </div>
                 </div>
+
+                {/* Whole-Site Multi-Faceted Understanding */}
+                {(item.site_positioning ||
+                  (item.core_features && item.core_features.length > 0) ||
+                  item.target_audience ||
+                  item.pricing_model ||
+                  (item.use_cases && item.use_cases.length > 0)) && (
+                  <div
+                    style={{
+                      background: "rgba(184, 59, 40, 0.04)",
+                      border: "1px solid rgba(184, 59, 40, 0.14)",
+                      borderRadius: 8,
+                      padding: "10px 12px",
+                      marginBottom: 10,
+                      display: "flex",
+                      flexDirection: "column",
+                      gap: 7,
+                    }}
+                  >
+                    <div
+                      style={{
+                        display: "flex",
+                        flexWrap: "wrap",
+                        alignItems: "center",
+                        gap: 6,
+                        fontSize: 12,
+                      }}
+                    >
+                      <span
+                        style={{
+                          fontWeight: 700,
+                          color: "var(--seal-red)",
+                          letterSpacing: "0.02em",
+                        }}
+                      >
+                        全站多维认知
+                      </span>
+                      {item.target_audience && (
+                        <span
+                          className="pill"
+                          style={{
+                            background: "rgba(44, 42, 38, 0.06)",
+                            color: "var(--ink-primary)",
+                          }}
+                        >
+                          面向：{item.target_audience}
+                        </span>
+                      )}
+                      {item.pricing_model && (
+                        <span
+                          className="pill"
+                          style={{
+                            background: "rgba(162, 123, 56, 0.12)",
+                            color: "var(--brass)",
+                          }}
+                        >
+                          模式：{item.pricing_model}
+                        </span>
+                      )}
+                      {item.explored_pages && item.explored_pages.length > 0 && (
+                        <span
+                          className="pill font-mono"
+                          style={{
+                            background: "rgba(44, 42, 38, 0.05)",
+                            color: "var(--ink-secondary)",
+                            fontSize: 11,
+                          }}
+                          title={`已额外探测站内页面：\n${item.explored_pages.join("\n")}`}
+                        >
+                          已跨页探测 +{item.explored_pages.length} 页
+                        </span>
+                      )}
+                    </div>
+
+                    {item.site_positioning && (
+                      <div
+                        style={{
+                          fontSize: 13,
+                          lineHeight: 1.55,
+                          color: "var(--ink-primary)",
+                        }}
+                      >
+                        {item.site_positioning}
+                      </div>
+                    )}
+
+                    {item.core_features && item.core_features.length > 0 && (
+                      <div
+                        style={{
+                          display: "flex",
+                          flexWrap: "wrap",
+                          alignItems: "center",
+                          gap: 5,
+                          fontSize: 12,
+                        }}
+                      >
+                        <span style={{ color: "var(--ink-muted)", fontWeight: 600 }}>核心功能：</span>
+                        {item.core_features.map((feat, idx) => (
+                          <span
+                            key={idx}
+                            style={{
+                              background: "var(--paper-bg)",
+                              border: "1px solid var(--border-subtle)",
+                              borderRadius: 5,
+                              padding: "1px 7px",
+                              color: "var(--ink-primary)",
+                            }}
+                          >
+                            {feat}
+                          </span>
+                        ))}
+                      </div>
+                    )}
+
+                    {item.use_cases && item.use_cases.length > 0 && (
+                      <div
+                        style={{
+                          display: "flex",
+                          flexWrap: "wrap",
+                          alignItems: "center",
+                          gap: 5,
+                          fontSize: 12,
+                        }}
+                      >
+                        <span style={{ color: "var(--ink-muted)", fontWeight: 600 }}>适用场景：</span>
+                        {item.use_cases.map((uc, idx) => (
+                          <span
+                            key={idx}
+                            style={{
+                              background: "rgba(184, 59, 40, 0.06)",
+                              borderRadius: 5,
+                              padding: "1px 7px",
+                              color: "var(--ink-secondary)",
+                            }}
+                          >
+                            {uc}
+                          </span>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                )}
 
                 {/* AI Summary */}
                 <p className="web-item-summary">{item.summary}</p>

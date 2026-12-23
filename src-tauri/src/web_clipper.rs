@@ -9,10 +9,11 @@ use regex::Regex;
 use reqwest::Client;
 use serde::Deserialize;
 use serde_json::{json, Value};
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::sync::{OnceLock, RwLock};
+use std::time::{Duration, Instant};
 
 const MAX_HTML_BYTES: usize = 4 * 1024 * 1024;
 
@@ -50,6 +51,28 @@ struct WebAiAnalysis {
     tags: Vec<String>,
     #[serde(default)]
     language: String,
+    #[serde(default)]
+    site_positioning: String,
+    #[serde(default)]
+    core_features: Vec<String>,
+    #[serde(default)]
+    target_audience: String,
+    #[serde(default)]
+    pricing_model: String,
+    #[serde(default)]
+    use_cases: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default)]
+struct SiteContextProbe {
+    homepage_title: String,
+    homepage_desc: String,
+    homepage_excerpt: String,
+    nav_items: Vec<String>,
+    schema_types: Vec<String>,
+    subpage_label: String,
+    subpage_excerpt: String,
+    explored_pages: Vec<String>,
 }
 
 pub fn normalize_url(raw: &str) -> Result<String> {
@@ -142,33 +165,77 @@ fn strip_tags_re() -> &'static Regex {
     RE.get_or_init(|| Regex::new(r"(?is)<[^>]+>").unwrap())
 }
 
-fn extract_meta_content(html: &str, attr_key: &str, attr_val: &str) -> Option<String> {
-    let escaped = regex::escape(attr_val);
-    let pat1 = format!(
-        r#"(?is)<meta\b[^>]*\b{attr_key}\s*=\s*["']{escaped}["'][^>]*\bcontent\s*=\s*["']([^"']+)["'][^>]*>"#
-    );
-    let pat2 = format!(
-        r#"(?is)<meta\b[^>]*\bcontent\s*=\s*["']([^"']+)["'][^>]*\b{attr_key}\s*=\s*["']{escaped}["'][^>]*>"#
-    );
-    for pat in [pat1, pat2] {
-        if let Ok(re) = Regex::new(&pat) {
-            if let Some(caps) = re.captures(html) {
-                if let Some(m) = caps.get(1) {
-                    let val = decode_html_entities(m.as_str()).trim().to_string();
-                    if !val.is_empty() {
-                        return Some(val);
-                    }
+/// Returns the `<head>...</head>` slice (or first 64 KB) so metadata extraction
+/// never scans multi-megabyte HTML bodies.
+fn head_slice(html: &str) -> &str {
+    static HEAD_END_RE: OnceLock<Regex> = OnceLock::new();
+    let re = HEAD_END_RE.get_or_init(|| Regex::new(r"(?i)</head>").unwrap());
+    if let Some(m) = re.find(html) {
+        return &html[..m.end()];
+    }
+    if html.len() <= 65_536 {
+        return html;
+    }
+    let mut end = 65_536;
+    while end > 0 && !html.is_char_boundary(end) {
+        end -= 1;
+    }
+    &html[..end]
+}
+
+/// Single-pass `<meta>` parser using pre-compiled `OnceLock` regexes.
+/// Eliminates up to 28 runtime `Regex::new` compilations and full-HTML scans per clip.
+fn extract_meta_map(html: &str) -> HashMap<(String, String), String> {
+    static META_TAG_RE: OnceLock<Regex> = OnceLock::new();
+    static ATTR_RE: OnceLock<Regex> = OnceLock::new();
+    let meta_re = META_TAG_RE.get_or_init(|| Regex::new(r"(?is)<meta\b[^>]*>").unwrap());
+    let attr_re = ATTR_RE.get_or_init(|| {
+        Regex::new(r#"(?is)\b(name|property|content)\s*=\s*(?:"([^"]*)"|'([^']*)')"#).unwrap()
+    });
+
+    let head = head_slice(html);
+    let mut map: HashMap<(String, String), String> = HashMap::with_capacity(16);
+    for m in meta_re.find_iter(head) {
+        let tag = m.as_str();
+        let mut key_type: Option<String> = None;
+        let mut key_val: Option<String> = None;
+        let mut content_val: Option<String> = None;
+        for caps in attr_re.captures_iter(tag) {
+            let k = caps.get(1).map(|x| x.as_str().to_ascii_lowercase()).unwrap_or_default();
+            let v = caps
+                .get(2)
+                .or_else(|| caps.get(3))
+                .map(|x| x.as_str())
+                .unwrap_or("");
+            match k.as_str() {
+                "name" | "property" => {
+                    key_type = Some(k);
+                    key_val = Some(v.trim().to_ascii_lowercase());
                 }
+                "content" => {
+                    content_val = Some(v.to_string());
+                }
+                _ => {}
+            }
+        }
+        if let (Some(kt), Some(kv), Some(cv)) = (key_type, key_val, content_val) {
+            let decoded = decode_html_entities(&cv).trim().to_string();
+            if !decoded.is_empty() {
+                map.entry((kt, kv)).or_insert(decoded);
             }
         }
     }
-    None
+    map
 }
 
-fn extract_tag_text(html: &str, tag: &str) -> Option<String> {
-    let pat = format!(r"(?is)<{tag}\b[^>]*>(.*?)</{tag}>");
-    let re = Regex::new(&pat).ok()?;
-    let caps = re.captures(html)?;
+fn meta_get(map: &HashMap<(String, String), String>, attr_key: &str, attr_val: &str) -> Option<String> {
+    map.get(&(attr_key.to_ascii_lowercase(), attr_val.to_ascii_lowercase())).cloned()
+}
+
+fn extract_title_text(html: &str) -> Option<String> {
+    static TITLE_RE: OnceLock<Regex> = OnceLock::new();
+    let re = TITLE_RE.get_or_init(|| Regex::new(r"(?is)<title\b[^>]*>(.*?)</title>").unwrap());
+    let caps = re.captures(head_slice(html))?;
     let inner = caps.get(1)?.as_str();
     let strip = strip_tags_re();
     let clean = decode_html_entities(&strip.replace_all(inner, " "))
@@ -286,14 +353,25 @@ fn estimate_reading(text: &str) -> (usize, usize) {
     (total_units, mins)
 }
 
+/// Shared persistent HTTP client for webpage fetching & site probing.
+/// Reuses rustls root certificates, TLS sessions, and HTTP/2 keep-alive pools across requests.
+fn web_fetch_client() -> &'static Client {
+    static CLIENT: OnceLock<Client> = OnceLock::new();
+    CLIENT.get_or_init(|| {
+        Client::builder()
+            .timeout(Duration::from_secs(20))
+            .connect_timeout(Duration::from_secs(8))
+            .pool_idle_timeout(Duration::from_secs(90))
+            .redirect(reqwest::redirect::Policy::limited(10))
+            .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
+            .build()
+            .unwrap_or_else(|_| Client::new())
+    })
+}
+
 pub async fn fetch_and_extract_webpage(url: &str) -> Result<ExtractedWebpage> {
     let norm = normalize_url(url)?;
-    let client = Client::builder()
-        .timeout(Duration::from_secs(20))
-        .redirect(reqwest::redirect::Policy::limited(10))
-        .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
-        .build()
-        .context("create HTTP client")?;
+    let client = web_fetch_client();
 
     let resp = client
         .get(&norm)
@@ -352,24 +430,25 @@ pub async fn fetch_and_extract_webpage(url: &str) -> Result<ExtractedWebpage> {
         });
     }
 
-    let og_title = extract_meta_content(&html, "property", "og:title")
-        .or_else(|| extract_meta_content(&html, "name", "twitter:title"));
-    let html_title = extract_tag_text(&html, "title");
+    let meta = extract_meta_map(&html);
+    let og_title = meta_get(&meta, "property", "og:title")
+        .or_else(|| meta_get(&meta, "name", "twitter:title"));
+    let html_title = extract_title_text(&html);
     let raw_title = og_title.or(html_title).unwrap_or_else(|| domain.clone());
 
-    let description = extract_meta_content(&html, "property", "og:description")
-        .or_else(|| extract_meta_content(&html, "name", "description"))
-        .or_else(|| extract_meta_content(&html, "name", "twitter:description"))
+    let description = meta_get(&meta, "property", "og:description")
+        .or_else(|| meta_get(&meta, "name", "description"))
+        .or_else(|| meta_get(&meta, "name", "twitter:description"))
         .unwrap_or_default();
 
-    let site_name = extract_meta_content(&html, "property", "og:site_name")
+    let site_name = meta_get(&meta, "property", "og:site_name")
         .unwrap_or_else(|| domain.clone());
-    let keywords = extract_meta_content(&html, "name", "keywords").unwrap_or_default();
-    let author = extract_meta_content(&html, "name", "author")
-        .or_else(|| extract_meta_content(&html, "property", "article:author"))
+    let keywords = meta_get(&meta, "name", "keywords").unwrap_or_default();
+    let author = meta_get(&meta, "name", "author")
+        .or_else(|| meta_get(&meta, "property", "article:author"))
         .unwrap_or_default();
-    let cover_image = extract_meta_content(&html, "property", "og:image")
-        .or_else(|| extract_meta_content(&html, "name", "twitter:image"))
+    let cover_image = meta_get(&meta, "property", "og:image")
+        .or_else(|| meta_get(&meta, "name", "twitter:image"))
         .unwrap_or_default();
     let favicon_url = if origin.is_empty() {
         String::new()
@@ -421,9 +500,259 @@ fn infer_fallback_type(domain: &str, url: &str) -> (&'static str, &'static str) 
     }
 }
 
+async fn fetch_probe_html(url: &str) -> Option<String> {
+    let client = web_fetch_client();
+    let resp = client
+        .get(url)
+        .header("Accept", "text/html,application/xhtml+xml;q=0.9,*/*;q=0.8")
+        .header("Accept-Language", "zh-CN,zh;q=0.9,en;q=0.8")
+        .timeout(Duration::from_secs(4))
+        .send()
+        .await
+        .ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let ct = resp
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_lowercase();
+    if !ct.is_empty() && !ct.contains("html") && !ct.contains("text/") {
+        return None;
+    }
+    let bytes = resp.bytes().await.ok()?;
+    let slice = if bytes.len() > 260_000 {
+        &bytes[..260_000]
+    } else {
+        &bytes[..]
+    };
+    Some(String::from_utf8_lossy(slice).into_owned())
+}
+
+fn extract_nav_and_schema(
+    html: &str,
+    base_url: &str,
+) -> (Vec<String>, Vec<String>, Option<(String, String)>) {
+    static A_RE: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
+    static SCHEMA_RE: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
+    let a_re = A_RE.get_or_init(|| {
+        Regex::new(r#"(?is)<a\b[^>]*\bhref\s*=\s*["']([^"'#]+)["'][^>]*>(.*?)</a>"#).unwrap()
+    });
+    let schema_re = SCHEMA_RE.get_or_init(|| {
+        Regex::new(r#"(?is)"@type"\s*:\s*"([A-Za-z0-9_]+)""#).unwrap()
+    });
+    let strip = strip_tags_re();
+
+    let mut schema_types = Vec::new();
+    for caps in schema_re.captures_iter(html) {
+        if schema_types.len() >= 6 {
+            break;
+        }
+        if let Some(m) = caps.get(1) {
+            let t = m.as_str().to_string();
+            if !schema_types.contains(&t) {
+                schema_types.push(t);
+            }
+        }
+    }
+
+    let base = reqwest::Url::parse(base_url).ok();
+    let base_host = base.as_ref().and_then(|u| u.host_str()).unwrap_or("");
+    let mut nav_items = Vec::new();
+    let mut best_subpage: Option<(i32, String, String)> = None;
+
+    for caps in a_re.captures_iter(html) {
+        let href = caps.get(1).map(|m| m.as_str().trim()).unwrap_or("");
+        let inner = caps.get(2).map(|m| m.as_str()).unwrap_or("");
+        let label = decode_html_entities(&strip.replace_all(inner, " "))
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        let chars = label.chars().count();
+        if chars >= 2 && chars <= 22 && nav_items.len() < 18 && !nav_items.contains(&label) {
+            nav_items.push(label.clone());
+        }
+
+        if let Some(ref b) = base {
+            if let Ok(resolved) = b.join(href) {
+                if resolved.host_str().unwrap_or("") == base_host
+                    && (resolved.scheme() == "http" || resolved.scheme() == "https")
+                {
+                    let path_l = resolved.path().to_lowercase();
+                    let label_l = label.to_lowercase();
+                    let mut score = 0;
+                    if path_l.contains("about") || label_l.contains("关于") || label_l == "about" {
+                        score = 100;
+                    } else if path_l.contains("feature")
+                        || path_l.contains("product")
+                        || label_l.contains("功能")
+                        || label_l.contains("产品")
+                    {
+                        score = 90;
+                    } else if path_l.contains("pricing")
+                        || path_l.contains("plans")
+                        || label_l.contains("定价")
+                        || label_l.contains("价格")
+                    {
+                        score = 80;
+                    } else if path_l.contains("docs")
+                        || path_l.contains("guide")
+                        || label_l.contains("文档")
+                        || label_l.contains("指南")
+                    {
+                        score = 70;
+                    }
+                    if score > 0 && resolved.as_str() != base_url {
+                        if best_subpage.as_ref().map(|x| score > x.0).unwrap_or(true) {
+                            best_subpage = Some((score, label, resolved.to_string()));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let picked = best_subpage.map(|(_, label, url)| (label, url));
+    (nav_items, schema_types, picked)
+}
+
+const SITE_PROBE_CACHE_TTL: Duration = Duration::from_secs(30 * 60);
+const SITE_PROBE_CACHE_MAX: usize = 256;
+
+fn site_probe_cache() -> &'static RwLock<HashMap<String, (Instant, SiteContextProbe)>> {
+    static CACHE: OnceLock<RwLock<HashMap<String, (Instant, SiteContextProbe)>>> = OnceLock::new();
+    CACHE.get_or_init(|| RwLock::new(HashMap::new()))
+}
+
+/// Multi-page site context probe: explores homepage / GitHub repo root + 1 key overview page
+/// (strict 4s timeout, cached 30 min per site/repo) so local AI understands what the entire website/product actually does.
+async fn probe_site_context(target_url: &str, domain: &str) -> SiteContextProbe {
+    let mut probe = SiteContextProbe::default();
+    probe.explored_pages.push("当前收藏页".to_string());
+
+    let parsed = match reqwest::Url::parse(target_url) {
+        Ok(u) => u,
+        Err(_) => return probe,
+    };
+    let origin = origin_of(target_url);
+    if origin.is_empty() {
+        return probe;
+    }
+
+    let d_low = domain.to_lowercase();
+    let gh_segs: Vec<&str> = if d_low == "github.com" {
+        parsed.path().split('/').filter(|s| !s.is_empty()).collect()
+    } else {
+        Vec::new()
+    };
+    let cache_key = if d_low == "github.com" && gh_segs.len() >= 2 {
+        format!("{origin}/{}/{}", gh_segs[0], gh_segs[1])
+    } else {
+        origin.clone()
+    };
+
+    // Fast path: 30-min per-site/repo cache avoids re-fetching homepage & subpages on multi-tab clips
+    if let Ok(guard) = site_probe_cache().read() {
+        if let Some((ts, cached)) = guard.get(&cache_key) {
+            if ts.elapsed() < SITE_PROBE_CACHE_TTL {
+                return cached.clone();
+            }
+        }
+    }
+
+    let root_url = if d_low == "github.com" {
+        if gh_segs.len() > 2 {
+            Some((
+                format!("{origin}/{}/{}", gh_segs[0], gh_segs[1]),
+                "仓库主页".to_string(),
+            ))
+        } else {
+            None
+        }
+    } else if parsed.path() != "/" && !parsed.path().is_empty() {
+        Some((format!("{origin}/"), "站点首页".to_string()))
+    } else {
+        None
+    };
+
+    let mut candidate_subpage: Option<(String, String)> = None;
+
+    if let Some((r_url, r_label)) = root_url {
+        if let Some(html) = fetch_probe_html(&r_url).await {
+            probe.explored_pages.push(r_label);
+            let hmeta = extract_meta_map(&html);
+            probe.homepage_title = meta_get(&hmeta, "property", "og:title")
+                .or_else(|| extract_title_text(&html))
+                .unwrap_or_default();
+            probe.homepage_desc = meta_get(&hmeta, "property", "og:description")
+                .or_else(|| meta_get(&hmeta, "name", "description"))
+                .unwrap_or_default();
+            probe.homepage_excerpt = truncate_chars(&html_to_clean_text(&html), 1400);
+            let (nav, schemas, picked) = extract_nav_and_schema(&html, &r_url);
+            probe.nav_items = nav;
+            probe.schema_types = schemas;
+            candidate_subpage = picked;
+        }
+    } else {
+        // Saved URL IS already the homepage; probe /about and /pricing concurrently
+        let about_url = format!("{origin}/about");
+        let pricing_url = format!("{origin}/pricing");
+        let (a_html, p_html) = tokio::join!(
+            fetch_probe_html(&about_url),
+            fetch_probe_html(&pricing_url)
+        );
+        if let Some(h) = a_html {
+            let txt = truncate_chars(&html_to_clean_text(&h), 1000);
+            if txt.chars().count() >= 60 {
+                probe.subpage_label = "关于页 (/about)".to_string();
+                probe.subpage_excerpt = txt;
+                probe.explored_pages.push("关于页".to_string());
+            }
+        }
+        if probe.subpage_excerpt.is_empty() {
+            if let Some(h) = p_html {
+                let txt = truncate_chars(&html_to_clean_text(&h), 1000);
+                if txt.chars().count() >= 60 {
+                    probe.subpage_label = "定价/方案页 (/pricing)".to_string();
+                    probe.subpage_excerpt = txt;
+                    probe.explored_pages.push("定价页".to_string());
+                }
+            }
+        }
+    }
+
+    if let Some((label, sub_url)) = candidate_subpage {
+        if sub_url != target_url {
+            if let Some(h) = fetch_probe_html(&sub_url).await {
+                let txt = truncate_chars(&html_to_clean_text(&h), 1000);
+                if txt.chars().count() >= 60 {
+                    probe.subpage_label = format!("站内关键页（{label}）");
+                    probe.subpage_excerpt = txt;
+                    probe.explored_pages.push(format!("站内页:{label}"));
+                }
+            }
+        }
+    }
+
+    if let Ok(mut guard) = site_probe_cache().write() {
+        if guard.len() >= SITE_PROBE_CACHE_MAX {
+            guard.retain(|_, (ts, _)| ts.elapsed() < SITE_PROBE_CACHE_TTL);
+            if guard.len() >= SITE_PROBE_CACHE_MAX {
+                guard.clear();
+            }
+        }
+        guard.insert(cache_key, (Instant::now(), probe.clone()));
+    }
+
+    probe
+}
+
 async fn analyze_webpage_with_ollama(
     cfg: &AppConfig,
     page: &ExtractedWebpage,
+    site_ctx: &SiteContextProbe,
     user_note: &str,
     existing_categories: &[String],
 ) -> Result<(WebAiAnalysis, String)> {
@@ -444,12 +773,45 @@ async fn analyze_webpage_with_ollama(
         existing_categories.join("、")
     };
 
-    let body_preview = truncate_chars(&page.main_text, 4800);
-    let system_prompt = "你是 FolioMind（智匣）的网页内容智能识别与知识归档专家。\
-请仔细阅读抓取到的网页元信息与正文文本，精准识别该网站的性质、核心主题、关键要点，并严格输出合法的 JSON 对象（不要输出任何 Markdown 代码块或额外解释）。";
+    let mut site_context_block = String::new();
+    if !site_ctx.homepage_title.is_empty()
+        || !site_ctx.homepage_desc.is_empty()
+        || !site_ctx.homepage_excerpt.is_empty()
+    {
+        site_context_block.push_str(&format!(
+            "- 所属网站主页标题：{}\n- 所属网站主页简介：{}\n- 所属网站主页摘录：{}\n",
+            site_ctx.homepage_title,
+            site_ctx.homepage_desc,
+            truncate_chars(&site_ctx.homepage_excerpt, 900)
+        ));
+    }
+    if !site_ctx.nav_items.is_empty() {
+        site_context_block.push_str(&format!(
+            "- 网站导航栏目：{}\n",
+            site_ctx.nav_items.join(" / ")
+        ));
+    }
+    if !site_ctx.schema_types.is_empty() {
+        site_context_block.push_str(&format!(
+            "- 结构化 Schema 类型：{}\n",
+            site_ctx.schema_types.join(", ")
+        ));
+    }
+    if !site_ctx.subpage_excerpt.is_empty() {
+        site_context_block.push_str(&format!(
+            "- {} 摘录：{}\n",
+            site_ctx.subpage_label,
+            truncate_chars(&site_ctx.subpage_excerpt, 800)
+        ));
+    }
+
+    let body_preview = truncate_chars(&page.main_text, 4000);
+    let system_prompt = "你是 FolioMind（智匣）的全站多维网页认知与知识归档专家。\
+你不只是总结用户收藏的单个页面，而是结合当前页 + 所属网站主页 + 站内导航/关于页等多维信息，真正搞清楚『整个网站/产品到底是干嘛的、有什么核心功能、适合谁用、免费还是收费、用户什么时候会用到它』，并严格输出合法的 JSON 对象（不要输出任何 Markdown 代码块或额外解释）。";
 
     let user_prompt = format!(
-        "请分析以下网页内容并输出结构化 JSON：\n\
+        "请结合【当前收藏页】与【全站多维侦察信息】深入分析这个网站，并输出结构化 JSON：\n\
+        【当前收藏页信息】\n\
         - 网址：{}\n\
         - 域名：{}\n\
         - 站点名：{}\n\
@@ -460,15 +822,22 @@ async fn analyze_webpage_with_ollama(
         - 用户备注：{}\n\
         - 已有常用分类参考（优先复用，也可新建更贴切的短分类名）：{}\n\
         - 页面标题结构：\n{}\n\
-        - 网页正文摘录：\n{}\n\n\
+        - 当前页正文摘录：\n{}\n\n\
+        【全站多维侦察信息（主页/导航/关于页）】\n\
+        {}\n\n\
         请严格按以下 JSON Schema 输出：\n\
         {{\n\
           \"title\": \"提炼后的干净标题（去掉多余网站后缀，保留核心信息）\",\n\
           \"site_type\": \"从以下选一：技术文档 / 开源项目 / 深度文章 / 工具网站 / 学术论文 / 课程教程 / 资讯动态 / 设计灵感 / 生活服务 / 其他\",\n\
           \"category\": \"2~6字中文主分类\",\n\
-          \"summary\": \"2~3句高信息密度中文摘要，说明这个网站/页面具体是什么、解决什么问题或讲了什么核心内容\",\n\
-          \"key_points\": [\"核心要点1\", \"核心要点2\", \"核心要点3\"],\n\
-          \"tags\": [\"标签1\", \"标签2\", \"标签3\", \"标签4\"],\n\
+          \"site_positioning\": \"一句话精准说透『整个网站/产品到底是干嘛的』（面向整体站点定位，而非仅复述当前子页标题）\",\n\
+          \"core_features\": [\"核心功能或能力1\", \"核心功能或能力2\", \"核心功能或能力3\"],\n\
+          \"target_audience\": \"适合谁用（如：前端/Rust开发者、考研学生、设计师、普通办公人群等）\",\n\
+          \"pricing_model\": \"收费或开源模式（如：免费开源 / 免费增值含付费Pro / 纯免费内容站 / 商业付费SaaS / 未明确）\",\n\
+          \"use_cases\": [\"典型使用场景1（什么情况下会打开它）\", \"典型使用场景2\"],\n\
+          \"summary\": \"2~3句高信息密度中文摘要，兼顾『这个网站整体做什么』与『当前收藏的这一页具体讲了什么』\",\n\
+          \"key_points\": [\"当前页核心要点1\", \"当前页核心要点2\", \"当前页核心要点3\"],\n\
+          \"tags\": [\"标签1\", \"标签2\", \"标签3\", \"标签4\", \"标签5\"],\n\
           \"language\": \"zh 或 en 或 mixed\"\n\
         }}",
         page.final_url,
@@ -486,9 +855,14 @@ async fn analyze_webpage_with_ollama(
         cats_hint,
         headings_str,
         if body_preview.trim().is_empty() {
-            "（该页面可能依赖前端动态渲染，正文较少，请结合网址、域名、标题与简介进行识别）"
+            "（该页面可能依赖前端动态渲染，正文较少，请结合网址、域名、标题、简介与全站侦察信息进行综合判断）"
         } else {
             &body_preview
+        },
+        if site_context_block.trim().is_empty() {
+            "（本次仅获取了当前页，请结合域名、标题结构与正文推断其全站定位）"
+        } else {
+            site_context_block.trim()
         }
     );
 
@@ -665,6 +1039,31 @@ fn export_website_to_obsidian(cfg: &AppConfig, item: &SavedWebsite) -> Option<St
         format!("\n## 个人备注\n\n{}\n", item.user_note.trim())
     };
 
+    let mut intel_lines = Vec::new();
+    if !item.site_positioning.trim().is_empty() {
+        intel_lines.push(format!("- **这是干嘛的**：{}", item.site_positioning.trim()));
+    }
+    if !item.target_audience.trim().is_empty() {
+        intel_lines.push(format!("- **适合谁用**：{}", item.target_audience.trim()));
+    }
+    if !item.pricing_model.trim().is_empty() {
+        intel_lines.push(format!("- **收费/开源模式**：{}", item.pricing_model.trim()));
+    }
+    if !item.core_features.is_empty() {
+        intel_lines.push(format!("- **核心功能**：{}", item.core_features.join("；")));
+    }
+    if !item.use_cases.is_empty() {
+        intel_lines.push(format!("- **典型使用场景**：{}", item.use_cases.join("；")));
+    }
+    if !item.explored_pages.is_empty() {
+        intel_lines.push(format!("- **多维侦察参考**：{}", item.explored_pages.join(" + ")));
+    }
+    let intel_section = if intel_lines.is_empty() {
+        String::new()
+    } else {
+        format!("\n## 全站多维认知\n\n{}\n", intel_lines.join("\n"))
+    };
+
     let md = format!(
         "---\n\
 title: \"{}\"\n\
@@ -679,7 +1078,8 @@ tags:\n{}\n\
 ---\n\n\
 # {}\n\n\
 > 原文链接：[{}]({})  \n\
-> 站点类型：`{}` · 分类：`{}` · 预计阅读 `{} 分钟` · 收藏于 `{}`\n\n\
+> 站点类型：`{}` · 分类：`{}` · 预计阅读 `{} 分钟` · 收藏于 `{}`\n\
+{}\n\
 ## AI 内容识别摘要\n\n\
 {}\n\n\
 ## 核心要点\n\n\
@@ -707,6 +1107,7 @@ tags:\n{}\n\
         item.category,
         item.reading_minutes,
         item.saved_at,
+        intel_section,
         item.summary,
         key_points_md,
         note_section,
@@ -724,7 +1125,7 @@ tags:\n{}\n\
     }
 }
 
-fn sync_web_vault_index(cfg: &AppConfig, items: &[SavedWebsite]) {
+pub(crate) fn sync_web_vault_index(cfg: &AppConfig, items: &[SavedWebsite]) {
     if cfg.obsidian_vault.trim().is_empty() {
         return;
     }
@@ -781,8 +1182,14 @@ pub async fn clip_and_save_website<F>(
 where
     F: Fn(&str),
 {
-    on_stage("正在抓取网页并解析正文内容...");
-    let page = fetch_and_extract_webpage(raw_url).await?;
+    let norm_url = normalize_url(raw_url)?;
+    let pre_domain = extract_domain(&norm_url);
+    on_stage("正在并发抓取当前页与所属网站主页/导航...");
+    let (page_res, site_ctx) = tokio::join!(
+        fetch_and_extract_webpage(&norm_url),
+        probe_site_context(&norm_url, &pre_domain)
+    );
+    let page = page_res?;
 
     let mut items = load_websites();
     let existing_cats: Vec<String> = items
@@ -794,8 +1201,9 @@ where
         .collect();
 
     on_stage(&format!(
-        "已提取 {} 字正文，正在调用本地 AI 智能识别内容...",
-        page.word_count
+        "已提取 {} 字正文并侦察 {}，正在调用本地 AI 深度认知网站...",
+        page.word_count,
+        site_ctx.explored_pages.join("+")
     ));
 
     let (
@@ -809,7 +1217,12 @@ where
         ai_analyzed,
         ai_model,
         ai_error,
-    ) = match analyze_webpage_with_ollama(cfg, &page, user_note, &existing_cats).await {
+        site_positioning,
+        core_features,
+        target_audience,
+        pricing_model,
+        use_cases,
+    ) = match analyze_webpage_with_ollama(cfg, &page, &site_ctx, user_note, &existing_cats).await {
         Ok((ai, model_used)) => {
             let (fb_type, fb_cat) = infer_fallback_type(&page.domain, &page.final_url);
             let title = if ai.title.trim().is_empty() {
@@ -855,6 +1268,20 @@ where
             } else {
                 ai.language.trim().to_string()
             };
+            let core_features: Vec<String> = ai
+                .core_features
+                .into_iter()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .take(5)
+                .collect();
+            let use_cases: Vec<String> = ai
+                .use_cases
+                .into_iter()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .take(4)
+                .collect();
             (
                 title,
                 site_type,
@@ -866,6 +1293,11 @@ where
                 true,
                 model_used,
                 None,
+                ai.site_positioning.trim().to_string(),
+                core_features,
+                ai.target_audience.trim().to_string(),
+                ai.pricing_model.trim().to_string(),
+                use_cases,
             )
         }
         Err(e) => {
@@ -888,6 +1320,11 @@ where
                 false,
                 String::new(),
                 Some(e.to_string()),
+                site_ctx.homepage_desc.clone(),
+                Vec::new(),
+                String::new(),
+                String::new(),
+                Vec::new(),
             )
         }
     };
@@ -931,6 +1368,12 @@ where
         markdown_path: None,
         saved_at,
         updated_at: now,
+        site_positioning,
+        core_features,
+        target_audience,
+        pricing_model,
+        use_cases,
+        explored_pages: site_ctx.explored_pages,
     };
 
     on_stage("正在写入本地智库与 Obsidian 笔记...");
@@ -942,6 +1385,7 @@ where
         items.insert(0, item.clone());
     }
 
+    crate::webdav_sync::clear_tombstone(&item.id);
     save_websites(&items)?;
     sync_web_vault_index(cfg, &items);
     Ok(item)
@@ -993,6 +1437,7 @@ pub fn update_website_metadata(
 pub fn delete_website(cfg: &AppConfig, id: &str) -> Result<Vec<SavedWebsite>> {
     let mut items = load_websites();
     items.retain(|i| i.id != id);
+    crate::webdav_sync::record_tombstone(id);
     save_websites(&items)?;
     sync_web_vault_index(cfg, &items);
     Ok(items)
@@ -1169,6 +1614,15 @@ pub async fn clip_website_from_browser(
         .into_iter()
         .collect();
 
+    let site_ctx = if input.use_ai {
+        probe_site_context(&page.final_url, &page.domain).await
+    } else {
+        SiteContextProbe {
+            explored_pages: vec!["当前收藏页".to_string()],
+            ..Default::default()
+        }
+    };
+
     let (
         title,
         site_type,
@@ -1180,8 +1634,13 @@ pub async fn clip_website_from_browser(
         ai_analyzed,
         ai_model,
         ai_error,
+        site_positioning,
+        core_features,
+        target_audience,
+        pricing_model,
+        use_cases,
     ) = if input.use_ai {
-        match analyze_webpage_with_ollama(cfg, &page, &effective_note, &existing_cats).await {
+        match analyze_webpage_with_ollama(cfg, &page, &site_ctx, &effective_note, &existing_cats).await {
             Ok((ai, model_used)) => {
                 let (fb_type, fb_cat) = infer_fallback_type(&page.domain, &page.final_url);
                 let title = if ai.title.trim().is_empty() {
@@ -1227,6 +1686,20 @@ pub async fn clip_website_from_browser(
                 } else {
                     ai.language.trim().to_string()
                 };
+                let core_features: Vec<String> = ai
+                    .core_features
+                    .into_iter()
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .take(5)
+                    .collect();
+                let use_cases: Vec<String> = ai
+                    .use_cases
+                    .into_iter()
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .take(4)
+                    .collect();
                 (
                     title,
                     site_type,
@@ -1238,6 +1711,11 @@ pub async fn clip_website_from_browser(
                     true,
                     model_used,
                     None,
+                    ai.site_positioning.trim().to_string(),
+                    core_features,
+                    ai.target_audience.trim().to_string(),
+                    ai.pricing_model.trim().to_string(),
+                    use_cases,
                 )
             }
             Err(e) => {
@@ -1260,6 +1738,11 @@ pub async fn clip_website_from_browser(
                     false,
                     String::new(),
                     Some(e.to_string()),
+                    site_ctx.homepage_desc.clone(),
+                    Vec::new(),
+                    String::new(),
+                    String::new(),
+                    Vec::new(),
                 )
             }
         }
@@ -1283,6 +1766,11 @@ pub async fn clip_website_from_browser(
             false,
             String::new(),
             None,
+            String::new(),
+            Vec::new(),
+            String::new(),
+            String::new(),
+            Vec::new(),
         )
     };
 
@@ -1325,6 +1813,12 @@ pub async fn clip_website_from_browser(
         markdown_path: None,
         saved_at,
         updated_at: now,
+        site_positioning,
+        core_features,
+        target_audience,
+        pricing_model,
+        use_cases,
+        explored_pages: site_ctx.explored_pages,
     };
 
     item.markdown_path = export_website_to_obsidian(cfg, &item);
@@ -1335,6 +1829,7 @@ pub async fn clip_website_from_browser(
         items.insert(0, item.clone());
     }
 
+    crate::webdav_sync::clear_tombstone(&item.id);
     save_websites(&items)?;
     let cfg_bg = cfg.clone();
     let items_bg = items;

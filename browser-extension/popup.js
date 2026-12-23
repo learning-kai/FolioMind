@@ -275,8 +275,13 @@ async function handleClipCurrent() {
     $("dupDate").textContent = (item.updated_at || "刚刚").slice(0, 10);
     $("duplicateBanner").classList.remove("hidden");
 
-    $("resultCat").textContent = `${item.site_type || "网页"} · ${item.category || "未分类"}`;
-    $("resultSummary").textContent = item.summary || "已成功保存到本地网页智库。";
+    const metaParts = [item.site_type || "网页", item.category || "未分类"];
+    if (item.pricing_model) metaParts.push(item.pricing_model);
+    $("resultCat").textContent = metaParts.join(" · ");
+    const summaryParts = [];
+    if (item.site_positioning) summaryParts.push(`【全站定位】${item.site_positioning}`);
+    if (item.summary) summaryParts.push(item.summary);
+    $("resultSummary").textContent = summaryParts.join(" ") || "已成功保存到本地网页智库。";
     const tagsEl = $("resultTags");
     tagsEl.innerHTML = "";
     (item.tags || []).slice(0, 6).forEach((t) => {
@@ -308,8 +313,13 @@ async function prefetchVaultCache() {
           it.title,
           it.domain,
           it.summary,
+          it.site_positioning,
+          it.target_audience,
+          it.pricing_model,
           it.category,
           it.user_note,
+          ...(it.core_features || []),
+          ...(it.use_cases || []),
           ...(it.tags || []),
         ]
           .join("\n")
@@ -355,7 +365,7 @@ function renderVaultItems(entries, query) {
 
     const sum = document.createElement("div");
     sum.className = "vault-item-summary";
-    sum.textContent = it.summary || it.user_note || it.domain;
+    sum.textContent = it.site_positioning || it.summary || it.user_note || it.domain;
 
     const meta = document.createElement("div");
     meta.className = "vault-item-meta";

@@ -29,6 +29,25 @@ export interface AppConfig {
   update_repo: string;
   update_mirror_prefix: string;
   skipped_update_version: string;
+  webdav_enabled: boolean;
+  webdav_url: string;
+  webdav_username: string;
+  webdav_password: string;
+  webdav_auto_sync: boolean;
+}
+
+export interface WebDavSyncStatus {
+  enabled: boolean;
+  auto_sync: boolean;
+  configured: boolean;
+  state: "idle" | "syncing" | "ok" | "error" | string;
+  last_sync_at?: string | null;
+  last_message: string;
+  local_count: number;
+  remote_count: number;
+  pulled: number;
+  pushed: number;
+  deleted: number;
 }
 
 export interface MoveRecord {
@@ -223,6 +242,12 @@ export interface SavedWebsite {
   markdown_path?: string | null;
   saved_at: string;
   updated_at: string;
+  site_positioning?: string;
+  core_features?: string[];
+  target_audience?: string;
+  pricing_model?: string;
+  use_cases?: string[];
+  explored_pages?: string[];
 }
 
 export interface KnowledgeEntry {
