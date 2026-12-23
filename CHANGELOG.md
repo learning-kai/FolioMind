@@ -2,6 +2,19 @@
 
 All notable changes to **FolioMind (智匣)** are documented in this file.
 
+## 1.3.0 - 2026-12-23
+
+### Features
+- **Edge / Chrome Companion Browser Extension (`browser-extension/`) + Local HTTP Bridge (`browser_bridge.rs`)**: Clip the current webpage, highlighted snippets, or multiple open tabs with one click (`Alt+Shift+S`, context menu, or popup) straight into FolioMind's local AI Web Vault & Obsidian sync.
+- **Enhanced File Intelligence & Semantic Query Expansion (`file_intel.rs`, `FileSearchPanel.tsx`, `CommandPalette.tsx`)**: Smarter multi-term deduplication & expansion, deeper Folder DNA + AI brief ranking, and richer inline search results.
+- **Upgraded AI Web Clipper (`web_clipper.rs`, `WebVaultPanel.tsx`)**: Improved webpage content extraction, duplicate URL detection, and direct extension-folder launcher in the UI.
+- **10-Frame Supersampled Icon Generator (`scripts/generate_icons.py`)**: Crisp 10-resolution `icon.ico` (`16`–`256px`) plus matching browser-extension icons (`16/32/48/128px`).
+- **Frontend Lazy Code-Splitting (`App.tsx`)**: Route-level lazy chunks for faster startup and lighter memory footprint.
+
+### Fixes
+- Fix Rust compiler and borrow-checker issues across `extractor.rs`, `browser_bridge.rs`, `file_intel.rs`, and `lib.rs` (zero warnings, 14/14 unit tests passing).
+- Ignore auto-generated `00_目录DNA与文件简述.md` sidecars in `.gitignore`.
+
 ## 1.2.0 - 2026-12-23
 
 ### Features
