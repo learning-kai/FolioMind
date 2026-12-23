@@ -161,12 +161,19 @@ pub struct MoveRecord {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct KnowledgeEntry {
     pub path: String,
+    #[serde(default)]
     pub src_name: String,
+    #[serde(default)]
     pub summary: String,
+    #[serde(default)]
     pub tags: Vec<String>,
+    #[serde(default)]
     pub reason: String,
+    #[serde(default = "default_confidence")]
     pub confidence: f64,
+    #[serde(default)]
     pub timestamp: String,
+    #[serde(default)]
     pub target_root: String,
 }
 

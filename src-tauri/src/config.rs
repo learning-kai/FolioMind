@@ -59,7 +59,8 @@ pub fn load_config() -> AppConfig {
     let path = config_path();
     if path.exists() {
         if let Ok(raw) = fs::read_to_string(&path) {
-            if let Ok(cfg) = serde_json::from_str::<AppConfig>(&raw) {
+            let clean = raw.trim_start_matches('\u{feff}');
+            if let Ok(cfg) = serde_json::from_str::<AppConfig>(clean) {
                 return cfg;
             }
         }
