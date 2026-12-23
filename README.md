@@ -92,11 +92,9 @@ flowchart TB
    git clone https://github.com/learning-kai/FolioMind.git
    cd FolioMind
    npm install
-   npm run build
-   cd src-tauri
-   cargo build --release
+   npx tauri build --no-bundle
    ```
-   The standalone optimized executable will be created at:
+   The standalone optimized executable (with all frontend assets embedded) will be created at:
    ```text
    src-tauri/target/release/foliomind.exe
    ```
