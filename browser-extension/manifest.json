@@ -1,0 +1,43 @@
+{
+  "manifest_version": 3,
+  "name": "FolioMind 智匣 · 网页智库助手",
+  "short_name": "FolioMind 智匣",
+  "version": "1.3.0",
+  "description": "一键收藏当前网页、选中片段或批量标签页到 FolioMind 本地 AI 网页智库，自动提炼摘要与标签并同步 Obsidian（Edge / Chrome 通用）",
+  "icons": {
+    "16": "icons/icon16.png",
+    "32": "icons/icon32.png",
+    "48": "icons/icon48.png",
+    "128": "icons/icon128.png"
+  },
+  "action": {
+    "default_title": "FolioMind 智匣 · 一键存入网页智库 (Alt+Shift+S)",
+    "default_popup": "popup.html",
+    "default_icon": {
+      "16": "icons/icon16.png",
+      "32": "icons/icon32.png",
+      "48": "icons/icon48.png",
+      "128": "icons/icon128.png"
+    }
+  },
+  "background": {
+    "service_worker": "background.js"
+  },
+  "permissions": [
+    "activeTab",
+    "scripting",
+    "contextMenus",
+    "tabs",
+    "storage",
+    "notifications"
+  ],
+  "commands": {
+    "quick-clip-page": {
+      "suggested_key": {
+        "default": "Alt+Shift+S",
+        "mac": "Alt+Shift+S"
+      },
+      "description": "一键收藏当前网页到 FolioMind 网页智库"
+    }
+  }
+}

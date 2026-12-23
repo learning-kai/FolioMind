@@ -3,17 +3,18 @@ use crate::dedup::norm_path_key;
 use crate::extractor::{self, truncate_chars};
 use crate::models::{
     AppConfig, FileSearchHit, FileSearchResponse, FolderDnaReport, FolderFileBrief, KnowledgeEntry,
-    VaultIndexResult,
+    VaultIndexResult, WebSearchHit,
 };
 use crate::ollama::parse_json_robust;
+use crate::web_clipper;
 use anyhow::{Context, Result};
 use chrono::{DateTime, Local};
-use reqwest::Client;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, OnceLock, RwLock};
 use std::time::{Duration, Instant, UNIX_EPOCH};
 use walkdir::WalkDir;
 
@@ -57,12 +58,107 @@ struct DocBriefAi {
     entities: Vec<String>,
 }
 
+#[derive(Debug, Clone)]
+struct PrecomputedKnowledgeBlob {
+    folder_dna_low: String,
+    brief_blob_low: String,
+    snippet_low: String,
+    doc_type_low: String,
+}
+
+#[derive(Default)]
+struct KnowledgeCache {
+    mtime_secs: u64,
+    file_len: u64,
+    map: Arc<BTreeMap<String, KnowledgeEntry>>,
+    blobs: Arc<HashMap<String, PrecomputedKnowledgeBlob>>,
+}
+
+fn knowledge_cache() -> &'static RwLock<KnowledgeCache> {
+    static CACHE: OnceLock<RwLock<KnowledgeCache>> = OnceLock::new();
+    CACHE.get_or_init(|| RwLock::new(KnowledgeCache::default()))
+}
+
+fn build_knowledge_blobs(
+    map: &BTreeMap<String, KnowledgeEntry>,
+) -> HashMap<String, PrecomputedKnowledgeBlob> {
+    let mut blobs = HashMap::with_capacity(map.len());
+    for (k, v) in map {
+        let brief_blob_low = format!(
+            "{} {} {} {} {}",
+            v.summary,
+            v.doc_type,
+            v.key_points.join(" "),
+            v.tags.join(" "),
+            v.entities.join(" ")
+        )
+        .to_lowercase();
+        blobs.insert(
+            k.clone(),
+            PrecomputedKnowledgeBlob {
+                folder_dna_low: v.folder_dna.to_lowercase(),
+                brief_blob_low,
+                snippet_low: v.content_snippet.to_lowercase(),
+                doc_type_low: v.doc_type.to_lowercase(),
+            },
+        );
+    }
+    blobs
+}
+
+fn file_sig(path: &Path) -> (u64, u64) {
+    fs::metadata(path)
+        .ok()
+        .map(|m| {
+            let secs = m
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            (secs, m.len())
+        })
+        .unwrap_or((0, 0))
+}
+
+#[derive(Debug, Clone)]
+struct CachedFileEntry {
+    path: String,
+    key: String,
+    name: String,
+    name_low: String,
+    rel_low: String,
+    ext: String,
+    size_bytes: u64,
+    modified_at: String,
+    folder_dna: String,
+    folder_dna_low: String,
+    fallback_doc_type: &'static str,
+    fallback_doc_type_low: &'static str,
+}
+
+struct CachedVaultSnapshot {
+    built_at: Instant,
+    entries: Arc<Vec<CachedFileEntry>>,
+}
+
+fn vault_snapshot_cache() -> &'static RwLock<HashMap<String, CachedVaultSnapshot>> {
+    static CACHE: OnceLock<RwLock<HashMap<String, CachedVaultSnapshot>>> = OnceLock::new();
+    CACHE.get_or_init(|| RwLock::new(HashMap::new()))
+}
+
+pub fn invalidate_vault_cache() {
+    if let Ok(mut guard) = vault_snapshot_cache().write() {
+        guard.clear();
+    }
+}
+
+#[inline]
 pub fn is_sidecar_or_system_file(name: &str) -> bool {
-    let low = name.to_lowercase();
     name.starts_with('.')
         || name.starts_with("~$")
-        || low == "desktop.ini"
-        || low == "thumbs.db"
+        || name.eq_ignore_ascii_case("desktop.ini")
+        || name.eq_ignore_ascii_case("thumbs.db")
         || name == DNA_SIDECAR_FILENAME
         || name == GLOBAL_DNA_INDEX_FILENAME
 }
@@ -87,12 +183,41 @@ fn format_modified_time(path: &Path) -> String {
         .unwrap_or_default()
 }
 
-pub fn load_knowledge_map() -> BTreeMap<String, KnowledgeEntry> {
+fn load_knowledge_snapshot(
+) -> (
+    Arc<BTreeMap<String, KnowledgeEntry>>,
+    Arc<HashMap<String, PrecomputedKnowledgeBlob>>,
+) {
     let p = config::knowledge_index_path();
-    fs::read_to_string(&p)
+    let (mtime_secs, file_len) = file_sig(&p);
+    if let Ok(guard) = knowledge_cache().read() {
+        if guard.mtime_secs == mtime_secs
+            && guard.file_len == file_len
+            && (file_len > 0 || guard.map.is_empty())
+        {
+            return (Arc::clone(&guard.map), Arc::clone(&guard.blobs));
+        }
+    }
+    let parsed: BTreeMap<String, KnowledgeEntry> = fs::read_to_string(&p)
         .ok()
-        .and_then(|s| serde_json::from_str::<BTreeMap<String, KnowledgeEntry>>(s.trim_start_matches('\u{feff}')).ok())
-        .unwrap_or_default()
+        .and_then(|s| {
+            serde_json::from_str::<BTreeMap<String, KnowledgeEntry>>(s.trim_start_matches('\u{feff}'))
+                .ok()
+        })
+        .unwrap_or_default();
+    let blobs = Arc::new(build_knowledge_blobs(&parsed));
+    let map = Arc::new(parsed);
+    if let Ok(mut guard) = knowledge_cache().write() {
+        guard.mtime_secs = mtime_secs;
+        guard.file_len = file_len;
+        guard.map = Arc::clone(&map);
+        guard.blobs = Arc::clone(&blobs);
+    }
+    (map, blobs)
+}
+
+pub fn load_knowledge_map() -> BTreeMap<String, KnowledgeEntry> {
+    (*load_knowledge_snapshot().0).clone()
 }
 
 pub fn save_knowledge_map(map: &BTreeMap<String, KnowledgeEntry>) -> Result<()> {
@@ -104,6 +229,16 @@ pub fn save_knowledge_map(map: &BTreeMap<String, KnowledgeEntry>) -> Result<()> 
     let body = serde_json::to_string_pretty(map)?;
     fs::write(&tmp, body).context("write temp file_knowledge_index.json")?;
     fs::rename(&tmp, &p).context("replace file_knowledge_index.json")?;
+    let (mtime_secs, file_len) = file_sig(&p);
+    let blobs = Arc::new(build_knowledge_blobs(map));
+    let arc_map = Arc::new(map.clone());
+    if let Ok(mut guard) = knowledge_cache().write() {
+        guard.mtime_secs = mtime_secs;
+        guard.file_len = file_len;
+        guard.map = arc_map;
+        guard.blobs = blobs;
+    }
+    invalidate_vault_cache();
     Ok(())
 }
 
@@ -225,10 +360,7 @@ async fn analyze_document_with_ollama(
         }
     );
 
-    let client = Client::builder()
-        .timeout(Duration::from_secs(90))
-        .build()
-        .unwrap_or_else(|_| Client::new());
+    let client = config::shared_http_client();
     let endpoint = format!("{}/api/chat", cfg.ollama_url.trim_end_matches('/'));
 
     let mut models = vec![cfg.brain_model.clone()];
@@ -253,7 +385,13 @@ async fn analyze_document_with_ollama(
                 "num_ctx": cfg.num_ctx.min(8192)
             }
         });
-        match client.post(&endpoint).json(&payload).send().await {
+        match client
+            .post(&endpoint)
+            .timeout(Duration::from_secs(90))
+            .json(&payload)
+            .send()
+            .await
+        {
             Ok(resp) if resp.status().is_success() => {
                 if let Ok(v) = resp.json::<Value>().await {
                     let content = v
@@ -735,11 +873,10 @@ fn quick_peek_text(path: &Path) -> String {
                     if let Ok(mut f) = zip.by_name("word/document.xml") {
                         let mut buf = Vec::new();
                         if std::io::Read::read_to_end(&mut f, &mut buf).is_ok() {
+                            static XML_TAG_RE: OnceLock<regex::Regex> = OnceLock::new();
+                            let re = XML_TAG_RE.get_or_init(|| regex::Regex::new(r"<[^>]+>").unwrap());
                             let raw = String::from_utf8_lossy(&buf);
-                            let re = regex::Regex::new(r"<[^>]+>").ok();
-                            if let Some(re) = re {
-                                return truncate_chars(&re.replace_all(&raw, " "), 1600);
-                            }
+                            return truncate_chars(&re.replace_all(&raw, " "), 1600);
                         }
                     }
                 }
@@ -756,8 +893,319 @@ fn quick_peek_text(path: &Path) -> String {
     }
 }
 
-/// Smart multi-signal file search combining filename, Folder DNA, AI content briefs,
-/// tags/entities, and optional on-demand deep document content scanning + auto-briefing.
+#[derive(Debug, Clone, Deserialize, Default)]
+struct AiQueryExpansion {
+    #[serde(default)]
+    intent_summary: String,
+    #[serde(default)]
+    expanded_terms: Vec<String>,
+    #[serde(default)]
+    doc_types: Vec<String>,
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+struct AiRankEntry {
+    #[serde(default)]
+    idx: usize,
+    #[serde(default)]
+    score: f64,
+    #[serde(default)]
+    reason: String,
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+struct AiRerankResult {
+    #[serde(default)]
+    ai_answer: String,
+    #[serde(default)]
+    file_ranks: Vec<AiRankEntry>,
+    #[serde(default)]
+    web_ranks: Vec<AiRankEntry>,
+}
+
+async fn call_ollama_json<T: serde::de::DeserializeOwned>(
+    cfg: &AppConfig,
+    system_prompt: &str,
+    user_prompt: &str,
+    timeout_secs: u64,
+    max_ctx: usize,
+) -> Result<(T, String)> {
+    let client = config::shared_http_client();
+    let endpoint = format!("{}/api/chat", cfg.ollama_url.trim_end_matches('/'));
+
+    let mut models = vec![cfg.brain_model.clone()];
+    if !cfg.fallback_model.trim().is_empty() && cfg.fallback_model != cfg.brain_model {
+        models.push(cfg.fallback_model.clone());
+    }
+
+    let mut last_err = anyhow::anyhow!("Ollama 未返回有效 JSON");
+    for model in models {
+        let payload = json!({
+            "model": model,
+            "messages": [
+                { "role": "system", "content": system_prompt },
+                { "role": "user", "content": user_prompt }
+            ],
+            "stream": false,
+            "think": false,
+            "format": "json",
+            "keep_alive": "2m",
+            "options": {
+                "temperature": 0.1,
+                "num_ctx": cfg.num_ctx.min(max_ctx as u32)
+            }
+        });
+        match client
+            .post(&endpoint)
+            .timeout(Duration::from_secs(timeout_secs))
+            .json(&payload)
+            .send()
+            .await
+        {
+            Ok(resp) if resp.status().is_success() => {
+                if let Ok(v) = resp.json::<Value>().await {
+                    let content = v
+                        .get("message")
+                        .and_then(|m| m.get("content"))
+                        .and_then(|c| c.as_str())
+                        .unwrap_or("");
+                    match parse_json_robust::<T>(content) {
+                        Ok(parsed) => return Ok((parsed, model)),
+                        Err(e) => last_err = e,
+                    }
+                }
+            }
+            Ok(resp) => {
+                last_err = anyhow::anyhow!("Ollama ({model}) HTTP {}", resp.status());
+            }
+            Err(e) => {
+                last_err = anyhow::anyhow!("Ollama ({model}) 请求失败：{e}");
+            }
+        }
+    }
+    Err(last_err)
+}
+
+pub fn merge_unique_terms(base_tokens: &[String], extra_terms: &[String]) -> Vec<String> {
+    let mut seen: BTreeSet<String> = base_tokens.iter().map(|s| s.to_lowercase()).collect();
+    let mut out = Vec::new();
+    for t in extra_terms {
+        let cleaned = t.trim().to_lowercase();
+        if cleaned.chars().count() < 2 || cleaned.chars().count() > 24 {
+            continue;
+        }
+        if seen.insert(cleaned) {
+            out.push(t.trim().to_string());
+        }
+    }
+    out
+}
+
+fn ai_expansion_cache() -> &'static RwLock<HashMap<String, (AiQueryExpansion, String)>> {
+    static CACHE: OnceLock<RwLock<HashMap<String, (AiQueryExpansion, String)>>> = OnceLock::new();
+    CACHE.get_or_init(|| RwLock::new(HashMap::new()))
+}
+
+async fn ai_expand_search_query(
+    cfg: &AppConfig,
+    query: &str,
+) -> Result<(AiQueryExpansion, String)> {
+    let cache_key = format!("{}::{}", cfg.brain_model, query.trim().to_lowercase());
+    if let Ok(guard) = ai_expansion_cache().read() {
+        if let Some(hit) = guard.get(&cache_key) {
+            return Ok(hit.clone());
+        }
+    }
+
+    let system_prompt = "你是 FolioMind（智匣）的本地语义搜索意图解析器。\
+把用户的自然语言检索需求拆解成高召回率的中文/英文关键词、同义词、缩写及可能涉及的文档类型。\
+只输出合法 JSON，不要输出任何额外解释或 Markdown。";
+
+    let user_prompt = format!(
+        "用户搜索词/问句：{query}\n\n\
+请输出如下 JSON：\n\
+{{\n\
+  \"intent_summary\": \"用15~30字概括用户到底想找什么\",\n\
+  \"expanded_terms\": [\"核心词1\", \"同义词2\", \"英文简称或相关概念3\", \"...\"],\n\
+  \"doc_types\": [\"可能匹配的文档类型，如 PDF/简历/讲义/报告/代码/模板/笔记，不确定可为空数组\"]\n\
+}}\n\
+要求：expanded_terms 给出 6~10 个精准短词（2~8字），不要重复整句。"
+    );
+
+    let res = call_ollama_json::<AiQueryExpansion>(cfg, system_prompt, &user_prompt, 25, 4096).await?;
+    if let Ok(mut guard) = ai_expansion_cache().write() {
+        if guard.len() >= 64 {
+            guard.clear();
+        }
+        guard.insert(cache_key, res.clone());
+    }
+    Ok(res)
+}
+
+async fn ai_rerank_and_answer(
+    cfg: &AppConfig,
+    query: &str,
+    intent: &str,
+    file_hits: &[FileSearchHit],
+    web_hits: &[WebSearchHit],
+) -> Result<(AiRerankResult, String)> {
+    let mut file_lines = Vec::new();
+    for (i, h) in file_hits.iter().take(12).enumerate() {
+        let brief = if h.brief.is_empty() {
+            "（未生成简述）".to_string()
+        } else {
+            truncate_chars(&h.brief, 110)
+        };
+        let tags = if h.tags.is_empty() {
+            String::new()
+        } else {
+            format!(" | 标签:{}", h.tags.join(","))
+        };
+        file_lines.push(format!(
+            "[F{i}] {} | 类型:{} | 目录DNA:{} | 简述:{}{}",
+            h.name, h.doc_type, h.folder_dna, brief, tags
+        ));
+    }
+
+    let mut web_lines = Vec::new();
+    for (i, w) in web_hits.iter().take(5).enumerate() {
+        let sum = truncate_chars(&w.summary, 100);
+        web_lines.push(format!(
+            "[W{i}] {} | 分类:{} ({}) | 摘要:{}",
+            w.title, w.category, w.domain, sum
+        ));
+    }
+
+    let system_prompt = "你是 FolioMind（智匣）的本地 AI 语义重排与检索问答引擎。\
+请根据用户搜索意图，对候选本地文件与网页收藏按真实语义相关性打分（0~100），给出简短命中理由，并用1~2句中文直接回答用户找到了什么、最推荐先打开哪一份。\
+严格输出合法 JSON，禁止编造候选列表中不存在的文件或网址。";
+
+    let user_prompt = format!(
+        "用户搜索：{query}\n\
+意图理解：{intent}\n\n\
+候选本地文件：\n{}\n\n\
+候选网页智库：\n{}\n\n\
+请输出如下 JSON：\n\
+{{\n\
+  \"ai_answer\": \"1~2句简洁中文结论，直接点出最相关的文件或网页名\",\n\
+  \"file_ranks\": [{{\"idx\": 0, \"score\": 95, \"reason\": \"15~35字命中理由\"}}],\n\
+  \"web_ranks\": [{{\"idx\": 0, \"score\": 88, \"reason\": \"15~35字命中理由\"}}]\n\
+}}\n\
+仅保留真正相关的条目（score >= 35），按相关性从高到低排序。",
+        if file_lines.is_empty() {
+            "（无候选文件）".to_string()
+        } else {
+            file_lines.join("\n")
+        },
+        if web_lines.is_empty() {
+            "（无候选网页）".to_string()
+        } else {
+            web_lines.join("\n")
+        }
+    );
+
+    call_ollama_json::<AiRerankResult>(cfg, system_prompt, &user_prompt, 35, 6144).await
+}
+
+pub fn search_saved_websites(
+    query: &str,
+    base_tokens: &[String],
+    expanded_terms: &[String],
+    limit: usize,
+) -> Vec<WebSearchHit> {
+    let q_low = query.trim().to_lowercase();
+    let exp_low: Vec<String> = expanded_terms.iter().map(|s| s.to_lowercase()).collect();
+    if base_tokens.is_empty() && exp_low.is_empty() {
+        return Vec::new();
+    }
+
+    let sites = web_clipper::load_websites_arc();
+    let mut hits: Vec<WebSearchHit> = Vec::new();
+
+    for site in sites.iter() {
+        let title_low = site.title.to_lowercase();
+        let meta_low = format!(
+            "{} {} {} {} {}",
+            site.category,
+            site.site_type,
+            site.domain,
+            site.tags.join(" "),
+            site.user_note
+        )
+        .to_lowercase();
+        let body_low = format!(
+            "{} {} {}",
+            site.summary,
+            site.key_points.join(" "),
+            site.content_excerpt
+        )
+        .to_lowercase();
+
+        let mut score = 0.0f64;
+        let mut matched_in = Vec::new();
+
+        if !base_tokens.is_empty() {
+            let t_hits = base_tokens.iter().filter(|t| title_low.contains(t.as_str())).count();
+            if t_hits > 0 {
+                score += 32.0 * (t_hits as f64 / base_tokens.len() as f64);
+                if title_low.contains(&q_low) {
+                    score += 14.0;
+                }
+                matched_in.push("网页标题".to_string());
+            }
+            let m_hits = base_tokens.iter().filter(|t| meta_low.contains(t.as_str())).count();
+            if m_hits > 0 {
+                score += 22.0 * (m_hits as f64 / base_tokens.len() as f64);
+                matched_in.push("分类标签".to_string());
+            }
+            let b_hits = base_tokens.iter().filter(|t| body_low.contains(t.as_str())).count();
+            if b_hits > 0 {
+                score += 36.0 * (b_hits as f64 / base_tokens.len() as f64);
+                matched_in.push("网页摘要".to_string());
+            }
+        }
+
+        if !exp_low.is_empty() {
+            let combined = format!("{title_low} {meta_low} {body_low}");
+            let e_hits = exp_low.iter().filter(|t| combined.contains(t.as_str())).count();
+            if e_hits > 0 {
+                score += 28.0 * (e_hits as f64 / exp_low.len().min(6) as f64).min(1.0);
+                if !matched_in.iter().any(|m| m == "语义扩展") {
+                    matched_in.push("语义扩展".to_string());
+                }
+            }
+        }
+
+        if score <= 0.0 {
+            continue;
+        }
+
+        hits.push(WebSearchHit {
+            id: site.id.clone(),
+            title: site.title.clone(),
+            url: site.final_url.clone(),
+            domain: site.domain.clone(),
+            category: site.category.clone(),
+            site_type: site.site_type.clone(),
+            summary: site.summary.clone(),
+            tags: site.tags.clone(),
+            markdown_path: site.markdown_path.clone(),
+            matched_in,
+            score: (score * 10.0).round() / 10.0,
+            ai_reason: String::new(),
+        });
+    }
+
+    hits.sort_by(|a, b| {
+        b.score
+            .partial_cmp(&a.score)
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+    hits.truncate(limit.clamp(1, 20));
+    hits
+}
+
+/// Smart multi-signal file search (backward-compatible wrapper without AI semantic mode).
 pub async fn smart_find_files(
     cfg: &AppConfig,
     query: &str,
@@ -766,37 +1214,75 @@ pub async fn smart_find_files(
     auto_brief_unindexed: bool,
     limit: usize,
 ) -> Result<FileSearchResponse> {
-    let t0 = Instant::now();
-    let tokens = tokenize_query(query);
-    let q_low = query.trim().to_lowercase();
-    let cap = limit.clamp(1, 60);
+    smart_find_files_ex(
+        cfg,
+        query,
+        root_dir,
+        deep_content_scan,
+        auto_brief_unindexed,
+        false,
+        false,
+        limit,
+        |_| {},
+    )
+    .await
+}
 
-    let mut roots: Vec<PathBuf> = Vec::new();
-    if let Some(custom) = root_dir.filter(|s| !s.trim().is_empty()) {
-        roots.push(PathBuf::from(custom));
-    } else {
-        if !cfg.sync_root.trim().is_empty() && Path::new(&cfg.sync_root).exists() {
-            roots.push(PathBuf::from(&cfg.sync_root));
-        }
-        if !cfg.projects_root.trim().is_empty() && Path::new(&cfg.projects_root).exists() {
-            roots.push(PathBuf::from(&cfg.projects_root));
-        }
-        if !cfg.inbox_dir.trim().is_empty() && Path::new(&cfg.inbox_dir).exists() {
-            roots.push(PathBuf::from(&cfg.inbox_dir));
+fn infer_fallback_doc_type_from_ext(ext: &str) -> (&'static str, &'static str) {
+    match ext {
+        ".pdf" => ("PDF 文档", "pdf 文档"),
+        ".docx" | ".doc" => ("Word 文档", "word 文档"),
+        ".pptx" | ".ppt" => ("演示文稿", "演示文稿"),
+        ".xlsx" | ".xls" | ".csv" => ("数据表格", "数据表格"),
+        ".md" | ".txt" => ("笔记文档", "笔记文档"),
+        ".zip" | ".7z" | ".rar" => ("归档压缩包", "归档压缩包"),
+        ".png" | ".jpg" | ".jpeg" | ".webp" => ("图像资料", "图像资料"),
+        _ if extractor::CODE_EXTS.contains(&ext) => ("代码脚本", "代码脚本"),
+        _ => ("通用文件", "通用文件"),
+    }
+}
+
+/// Build or reuse a 30-second in-memory pre-lowered snapshot of all files under `roots`.
+/// Computes Folder DNA in a single O(M) pass with zero extra `fs::read_dir` syscalls
+/// (eliminating the previous O(M^2) per-file read_dir + repeated WalkDir on every keystroke).
+fn get_or_build_vault_snapshot(
+    cfg: &AppConfig,
+    roots: &[PathBuf],
+) -> Arc<Vec<CachedFileEntry>> {
+    const SNAPSHOT_TTL: Duration = Duration::from_secs(30);
+    let cache_key = roots
+        .iter()
+        .map(|r| r.to_string_lossy().to_lowercase())
+        .collect::<Vec<_>>()
+        .join("|");
+
+    if let Ok(guard) = vault_snapshot_cache().read() {
+        if let Some(snap) = guard.get(&cache_key) {
+            if snap.built_at.elapsed() < SNAPSHOT_TTL {
+                return Arc::clone(&snap.entries);
+            }
         }
     }
 
-    let map = load_knowledge_map();
-    let mut total_scanned = 0usize;
-    let mut deep_peeks_used = 0usize;
-    let mut hits: Vec<FileSearchHit> = Vec::new();
+    struct RawScanItem {
+        path: PathBuf,
+        parent: PathBuf,
+        key: String,
+        name: String,
+        ext: String,
+        size_bytes: u64,
+        modified_at: String,
+    }
+
+    let mut raw_items: Vec<RawScanItem> = Vec::with_capacity(512);
     let mut seen_keys: BTreeSet<String> = BTreeSet::new();
+    let mut dir_stats: HashMap<PathBuf, (usize, HashMap<String, usize>)> = HashMap::new();
 
     for root in roots {
         if !root.exists() {
             continue;
         }
-        let walker = WalkDir::new(&root)
+        let walker = WalkDir::new(root)
             .max_depth(8)
             .into_iter()
             .filter_entry(|e| {
@@ -817,138 +1303,344 @@ pub async fn smart_find_files(
             if !seen_keys.insert(key.clone()) {
                 continue;
             }
-            total_scanned += 1;
-
             let name = entry.file_name().to_string_lossy().to_string();
-            let name_low = name.to_lowercase();
-            let rel_path = relative_vault_path(cfg, p);
-            let rel_low = rel_path.to_lowercase();
             let ext = extractor::ext_lower(p);
-            let known = map.get(&key);
+            let meta = entry.metadata().ok();
+            let size_bytes = meta.as_ref().map(|m| m.len()).unwrap_or(0);
+            let modified_at = meta
+                .and_then(|m| m.modified().ok())
+                .map(|t| {
+                    let dt: DateTime<Local> = t.into();
+                    dt.format("%Y-%m-%d %H:%M").to_string()
+                })
+                .unwrap_or_default();
 
-            let mut score = 0.0f64;
-            let mut matched_in: Vec<String> = Vec::new();
-
-            if tokens.is_empty() {
-                // Empty query: return recently indexed files first
-                if let Some(k) = known {
-                    score = if k.ai_analyzed { 10.0 } else { 5.0 };
-                    matched_in.push("已建档".to_string());
-                } else {
-                    continue;
-                }
+            let parent = p.parent().unwrap_or(p).to_path_buf();
+            let stat = dir_stats.entry(parent.clone()).or_insert_with(|| (0, HashMap::new()));
+            stat.0 += 1;
+            let ext_label = ext.trim_start_matches('.').to_uppercase();
+            let label = if ext_label.is_empty() {
+                "FILE".to_string()
             } else {
-                // 1. Filename match
-                let mut fn_hits = 0usize;
-                for tok in &tokens {
-                    if name_low.contains(tok) {
-                        fn_hits += 1;
-                    }
-                }
-                if fn_hits > 0 {
-                    score += 30.0 * (fn_hits as f64 / tokens.len() as f64);
-                    if name_low.contains(&q_low) {
-                        score += 18.0;
-                    }
-                    matched_in.push("文件名".to_string());
-                }
+                ext_label
+            };
+            *stat.1.entry(label).or_insert(0) += 1;
 
-                // 2. Folder DNA / relative path match
-                let folder_dna_low = known
-                    .map(|k| k.folder_dna.to_lowercase())
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or_else(|| rel_low.clone());
-                let mut dna_hits = 0usize;
-                for tok in &tokens {
-                    if rel_low.contains(tok) || folder_dna_low.contains(tok) {
-                        dna_hits += 1;
-                    }
-                }
-                if dna_hits > 0 {
-                    score += 22.0 * (dna_hits as f64 / tokens.len() as f64);
-                    matched_in.push("目录DNA".to_string());
-                }
-
-                // 3. AI Content Brief / Tags / Key Points / Entities / Cached Snippet
-                if let Some(k) = known {
-                    let brief_blob = format!(
-                        "{} {} {} {} {}",
-                        k.summary,
-                        k.doc_type,
-                        k.key_points.join(" "),
-                        k.tags.join(" "),
-                        k.entities.join(" ")
-                    )
-                    .to_lowercase();
-                    let mut brief_hits = 0usize;
-                    for tok in &tokens {
-                        if brief_blob.contains(tok) {
-                            brief_hits += 1;
-                        }
-                    }
-                    if brief_hits > 0 {
-                        score += 42.0 * (brief_hits as f64 / tokens.len() as f64);
-                        if brief_blob.contains(&q_low) {
-                            score += 15.0;
-                        }
-                        matched_in.push("内容简述".to_string());
-                    } else if !k.content_snippet.is_empty() {
-                        let snip_low = k.content_snippet.to_lowercase();
-                        let snip_hits = tokens.iter().filter(|t| snip_low.contains(t.as_str())).count();
-                        if snip_hits > 0 {
-                            score += 26.0 * (snip_hits as f64 / tokens.len() as f64);
-                            matched_in.push("缓存正文".to_string());
-                        }
-                    }
-                } else if deep_content_scan
-                    && score == 0.0
-                    && deep_peeks_used < 80
-                    && TEXT_READABLE_EXTS.contains(&ext.as_str())
-                {
-                    let size = entry.metadata().map(|m| m.len()).unwrap_or(0);
-                    if size > 0 && size <= 15 * 1024 * 1024 {
-                        deep_peeks_used += 1;
-                        let peek = quick_peek_text(p).to_lowercase();
-                        let peek_hits = tokens.iter().filter(|t| peek.contains(t.as_str())).count();
-                        if peek_hits > 0 {
-                            score += 28.0 * (peek_hits as f64 / tokens.len() as f64);
-                            matched_in.push("正文全文".to_string());
-                        }
-                    }
-                }
-            }
-
-            if score <= 0.0 {
-                continue;
-            }
-
-            let size_bytes = entry.metadata().map(|m| m.len()).unwrap_or(0);
-            let modified_at = format_modified_time(p);
-            let folder_dna = known
-                .map(|k| k.folder_dna.clone())
-                .filter(|s| !s.is_empty())
-                .unwrap_or_else(|| compute_folder_dna_label(cfg, p));
-
-            hits.push(FileSearchHit {
-                path: p.to_string_lossy().to_string(),
+            raw_items.push(RawScanItem {
+                path: p.to_path_buf(),
+                parent,
+                key,
                 name,
                 ext,
-                folder_dna,
-                brief: known.map(|k| k.summary.clone()).unwrap_or_default(),
-                doc_type: known
-                    .map(|k| k.doc_type.clone())
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or_else(|| infer_fallback_doc_type(p).to_string()),
-                key_points: known.map(|k| k.key_points.clone()).unwrap_or_default(),
-                tags: known.map(|k| k.tags.clone()).unwrap_or_default(),
-                entities: known.map(|k| k.entities.clone()).unwrap_or_default(),
-                matched_in,
-                score: (score * 10.0).round() / 10.0,
                 size_bytes,
                 modified_at,
-                ai_analyzed: known.map(|k| k.ai_analyzed).unwrap_or(false),
             });
         }
+    }
+
+    // Precompute Folder DNA string once per directory in O(D)
+    let mut dir_dna_map: HashMap<PathBuf, (String, String)> =
+        HashMap::with_capacity(dir_stats.len());
+    for (dir, (total_files, ext_counts)) in dir_stats {
+        let rel = relative_vault_path(cfg, &dir);
+        let dna = if total_files == 0 {
+            rel
+        } else {
+            let mut pairs: Vec<(String, usize)> = ext_counts.into_iter().collect();
+            pairs.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+            let top = pairs
+                .into_iter()
+                .take(3)
+                .map(|(k, v)| format!("{k}×{v}"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            format!("{rel} [共 {total_files} 件 · {top}]")
+        };
+        let dna_low = dna.to_lowercase();
+        dir_dna_map.insert(dir, (dna, dna_low));
+    }
+
+    let mut entries = Vec::with_capacity(raw_items.len());
+    for item in raw_items {
+        let rel_low = relative_vault_path(cfg, &item.path).to_lowercase();
+        let name_low = item.name.to_lowercase();
+        let (folder_dna, folder_dna_low) = dir_dna_map
+            .get(&item.parent)
+            .cloned()
+            .unwrap_or_else(|| (rel_low.clone(), rel_low.clone()));
+        let (fallback_doc_type, fallback_doc_type_low) =
+            infer_fallback_doc_type_from_ext(&item.ext);
+        entries.push(CachedFileEntry {
+            path: item.path.to_string_lossy().to_string(),
+            key: item.key,
+            name: item.name,
+            name_low,
+            rel_low,
+            ext: item.ext,
+            size_bytes: item.size_bytes,
+            modified_at: item.modified_at,
+            folder_dna,
+            folder_dna_low,
+            fallback_doc_type,
+            fallback_doc_type_low,
+        });
+    }
+
+    let arc = Arc::new(entries);
+    if let Ok(mut guard) = vault_snapshot_cache().write() {
+        if guard.len() >= 8 {
+            guard.clear();
+        }
+        guard.insert(
+            cache_key,
+            CachedVaultSnapshot {
+                built_at: Instant::now(),
+                entries: Arc::clone(&arc),
+            },
+        );
+    }
+    arc
+}
+
+/// Full smart file & web vault search with optional local Ollama AI semantic query expansion,
+/// semantic reranking, per-hit reasoning, and synthesized AI answer.
+#[allow(clippy::too_many_arguments)]
+pub async fn smart_find_files_ex<F>(
+    cfg: &AppConfig,
+    query: &str,
+    root_dir: Option<&str>,
+    deep_content_scan: bool,
+    auto_brief_unindexed: bool,
+    use_ai_semantic: bool,
+    include_websites: bool,
+    limit: usize,
+    on_stage: F,
+) -> Result<FileSearchResponse>
+where
+    F: Fn(&str),
+{
+    let t0 = Instant::now();
+    let tokens = tokenize_query(query);
+    let q_low = query.trim().to_lowercase();
+    let cap = limit.clamp(1, 60);
+
+    let mut ai_used = false;
+    let mut ai_model = String::new();
+    let mut ai_intent = String::new();
+    let mut expanded_terms: Vec<String> = Vec::new();
+    let mut ai_doc_types: Vec<String> = Vec::new();
+    let mut ai_answer = String::new();
+    let mut ai_note: Option<String> = None;
+
+    // Phase 1: Optional AI Query Expansion (cached in RAM for repeat/scope-switched queries)
+    if use_ai_semantic && !q_low.is_empty() {
+        on_stage("正在理解搜索意图并扩展语义关键词...");
+        match ai_expand_search_query(cfg, query).await {
+            Ok((exp, model)) => {
+                ai_used = true;
+                ai_model = model;
+                ai_intent = exp.intent_summary.trim().to_string();
+                expanded_terms = merge_unique_terms(&tokens, &exp.expanded_terms);
+                ai_doc_types = exp
+                    .doc_types
+                    .into_iter()
+                    .map(|s| s.trim().to_lowercase())
+                    .filter(|s| !s.is_empty())
+                    .collect();
+            }
+            Err(e) => {
+                ai_note = Some(format!(
+                    "本地 Ollama 暂不可用（已自动降级为极速多信号检索）：{}",
+                    truncate_chars(&e.to_string(), 80)
+                ));
+            }
+        }
+    }
+
+    let expanded_low: Vec<String> = expanded_terms.iter().map(|s| s.to_lowercase()).collect();
+
+    if use_ai_semantic && !q_low.is_empty() {
+        on_stage("正在联合检索本地文件库、目录 DNA 与网页智库...");
+    }
+
+    let mut roots: Vec<PathBuf> = Vec::new();
+    if let Some(custom) = root_dir.filter(|s| !s.trim().is_empty()) {
+        roots.push(PathBuf::from(custom));
+    } else {
+        if !cfg.sync_root.trim().is_empty() && Path::new(&cfg.sync_root).exists() {
+            roots.push(PathBuf::from(&cfg.sync_root));
+        }
+        if !cfg.projects_root.trim().is_empty() && Path::new(&cfg.projects_root).exists() {
+            roots.push(PathBuf::from(&cfg.projects_root));
+        }
+        if !cfg.inbox_dir.trim().is_empty() && Path::new(&cfg.inbox_dir).exists() {
+            roots.push(PathBuf::from(&cfg.inbox_dir));
+        }
+    }
+
+    let (map, blobs) = load_knowledge_snapshot();
+    let snapshot = get_or_build_vault_snapshot(cfg, &roots);
+    let total_scanned = snapshot.len();
+    let mut deep_peeks_used = 0usize;
+    let mut hits: Vec<FileSearchHit> = Vec::new();
+    let tok_denom = tokens.len().max(1) as f64;
+    let exp_denom = expanded_low.len().min(6).max(1) as f64;
+
+    for item in snapshot.iter() {
+        let known = map.get(&item.key);
+        let kblob = blobs.get(&item.key);
+
+        let mut score = 0.0f64;
+        let mut matched_in: Vec<String> = Vec::new();
+
+        if tokens.is_empty() && expanded_low.is_empty() {
+            if let Some(k) = known {
+                score = if k.ai_analyzed { 10.0 } else { 5.0 };
+                matched_in.push("已建档".to_string());
+            } else {
+                continue;
+            }
+        } else {
+            // 1. Filename match (zero heap alloc)
+            let fn_hits = tokens
+                .iter()
+                .filter(|t| item.name_low.contains(t.as_str()))
+                .count();
+            if fn_hits > 0 {
+                score += 30.0 * (fn_hits as f64 / tok_denom);
+                if item.name_low.contains(&q_low) {
+                    score += 18.0;
+                }
+                matched_in.push("文件名".to_string());
+            }
+
+            // 2. Folder DNA / relative path match (zero heap alloc)
+            let folder_dna_low = kblob
+                .map(|b| b.folder_dna_low.as_str())
+                .filter(|s| !s.is_empty())
+                .unwrap_or(item.folder_dna_low.as_str());
+            let dna_hits = tokens
+                .iter()
+                .filter(|t| item.rel_low.contains(t.as_str()) || folder_dna_low.contains(t.as_str()))
+                .count();
+            if dna_hits > 0 {
+                score += 22.0 * (dna_hits as f64 / tok_denom);
+                matched_in.push("目录DNA".to_string());
+            }
+
+            // 3. Pre-lowercased AI Content Brief / Tags / Entities / Cached Snippet (zero heap alloc)
+            if let Some(b) = kblob {
+                let brief_hits = tokens
+                    .iter()
+                    .filter(|t| b.brief_blob_low.contains(t.as_str()))
+                    .count();
+                if brief_hits > 0 {
+                    score += 42.0 * (brief_hits as f64 / tok_denom);
+                    if b.brief_blob_low.contains(&q_low) {
+                        score += 15.0;
+                    }
+                    matched_in.push("内容简述".to_string());
+                } else if !b.snippet_low.is_empty() {
+                    let snip_hits = tokens
+                        .iter()
+                        .filter(|t| b.snippet_low.contains(t.as_str()))
+                        .count();
+                    if snip_hits > 0 {
+                        score += 26.0 * (snip_hits as f64 / tok_denom);
+                        matched_in.push("缓存正文".to_string());
+                    }
+                }
+            }
+
+            // 4. AI Semantic Expanded Terms Recall (zero format! alloc)
+            if !expanded_low.is_empty() {
+                let brief_str = kblob.map(|b| b.brief_blob_low.as_str()).unwrap_or("");
+                let snip_str = kblob.map(|b| b.snippet_low.as_str()).unwrap_or("");
+                let exp_hits = expanded_low
+                    .iter()
+                    .filter(|t| {
+                        let ts = t.as_str();
+                        item.name_low.contains(ts)
+                            || item.rel_low.contains(ts)
+                            || folder_dna_low.contains(ts)
+                            || brief_str.contains(ts)
+                            || snip_str.contains(ts)
+                    })
+                    .count();
+                if exp_hits > 0 {
+                    score += 34.0 * (exp_hits as f64 / exp_denom).min(1.0);
+                    matched_in.push("语义扩展".to_string());
+                }
+
+                if !ai_doc_types.is_empty() && score > 0.0 {
+                    let dt_low = kblob
+                        .map(|b| b.doc_type_low.as_str())
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or(item.fallback_doc_type_low);
+                    if ai_doc_types
+                        .iter()
+                        .any(|dt| dt_low.contains(dt.as_str()) || item.ext.contains(dt.as_str()))
+                    {
+                        score += 10.0;
+                    }
+                }
+            }
+
+            // 5. Optional on-demand deep content peek for unindexed files
+            if known.is_none()
+                && deep_content_scan
+                && score == 0.0
+                && deep_peeks_used < 80
+                && TEXT_READABLE_EXTS.contains(&item.ext.as_str())
+                && item.size_bytes > 0
+                && item.size_bytes <= 15 * 1024 * 1024
+            {
+                deep_peeks_used += 1;
+                let peek = quick_peek_text(Path::new(&item.path)).to_lowercase();
+                let peek_hits = tokens.iter().filter(|t| peek.contains(t.as_str())).count();
+                let exp_peek_hits = expanded_low
+                    .iter()
+                    .filter(|t| peek.contains(t.as_str()))
+                    .count();
+                if peek_hits > 0 {
+                    score += 28.0 * (peek_hits as f64 / tok_denom);
+                    matched_in.push("正文全文".to_string());
+                } else if exp_peek_hits > 0 {
+                    score += 22.0 * (exp_peek_hits as f64 / exp_denom).min(1.0);
+                    matched_in.push("正文语义".to_string());
+                }
+            }
+        }
+
+        if score <= 0.0 {
+            continue;
+        }
+
+        let folder_dna = known
+            .map(|k| k.folder_dna.clone())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| item.folder_dna.clone());
+
+        hits.push(FileSearchHit {
+            path: item.path.clone(),
+            name: item.name.clone(),
+            ext: item.ext.clone(),
+            folder_dna,
+            brief: known.map(|k| k.summary.clone()).unwrap_or_default(),
+            doc_type: known
+                .map(|k| k.doc_type.clone())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| item.fallback_doc_type.to_string()),
+            key_points: known.map(|k| k.key_points.clone()).unwrap_or_default(),
+            tags: known.map(|k| k.tags.clone()).unwrap_or_default(),
+            entities: known.map(|k| k.entities.clone()).unwrap_or_default(),
+            matched_in,
+            score: (score * 10.0).round() / 10.0,
+            size_bytes: item.size_bytes,
+            modified_at: item.modified_at.clone(),
+            ai_analyzed: known.map(|k| k.ai_analyzed).unwrap_or(false),
+            ai_reason: String::new(),
+        });
     }
 
     hits.sort_by(|a, b| {
@@ -960,6 +1652,93 @@ pub async fn smart_find_files(
     });
     hits.truncate(cap);
 
+    // Search Saved Websites (网页智库) when enabled
+    let mut web_hits = if include_websites && !q_low.is_empty() {
+        search_saved_websites(query, &tokens, &expanded_terms, 8)
+    } else {
+        Vec::new()
+    };
+
+    // Phase 3: Optional AI Semantic Rerank + Direct Answer Synthesis
+    if use_ai_semantic && ai_used && !q_low.is_empty() && (!hits.is_empty() || !web_hits.is_empty())
+    {
+        on_stage("正在进行 AI 语义重排与综合问答...");
+        let intent_for_prompt = if ai_intent.is_empty() {
+            query.to_string()
+        } else {
+            ai_intent.clone()
+        };
+        match ai_rerank_and_answer(cfg, query, &intent_for_prompt, &hits, &web_hits).await {
+            Ok((rerank, model)) => {
+                if ai_model.is_empty() {
+                    ai_model = model;
+                }
+                ai_answer = rerank.ai_answer.trim().to_string();
+
+                let file_rank_map: HashMap<usize, (f64, String)> = rerank
+                    .file_ranks
+                    .into_iter()
+                    .map(|r| (r.idx, (r.score.clamp(0.0, 100.0), r.reason.trim().to_string())))
+                    .collect();
+
+                for (idx, h) in hits.iter_mut().enumerate() {
+                    if let Some((ai_sc, reason)) = file_rank_map.get(&idx) {
+                        h.score = ((h.score * 0.35 + ai_sc * 0.95) * 10.0).round() / 10.0;
+                        if !reason.is_empty() {
+                            h.ai_reason = reason.clone();
+                        }
+                        if !h.matched_in.iter().any(|m| m == "AI语义") {
+                            h.matched_in.insert(0, "AI语义".to_string());
+                        }
+                    }
+                }
+                hits.sort_by(|a, b| {
+                    b.score
+                        .partial_cmp(&a.score)
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                        .then_with(|| b.ai_analyzed.cmp(&a.ai_analyzed))
+                });
+
+                let web_rank_map: HashMap<usize, (f64, String)> = rerank
+                    .web_ranks
+                    .into_iter()
+                    .map(|r| (r.idx, (r.score.clamp(0.0, 100.0), r.reason.trim().to_string())))
+                    .collect();
+
+                for (idx, w) in web_hits.iter_mut().enumerate() {
+                    if let Some((ai_sc, reason)) = web_rank_map.get(&idx) {
+                        w.score = ((w.score * 0.35 + ai_sc * 0.95) * 10.0).round() / 10.0;
+                        if !reason.is_empty() {
+                            w.ai_reason = reason.clone();
+                        }
+                        if !w.matched_in.iter().any(|m| m == "AI语义") {
+                            w.matched_in.insert(0, "AI语义".to_string());
+                        }
+                    }
+                }
+                web_hits.sort_by(|a, b| {
+                    b.score
+                        .partial_cmp(&a.score)
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                });
+            }
+            Err(_) => {
+                if ai_answer.is_empty() && !hits.is_empty() {
+                    ai_answer = format!(
+                        "已通过 AI 语义扩展召回 {} 份本地文件{}，最靠前的是「{}」。",
+                        hits.len(),
+                        if web_hits.is_empty() {
+                            String::new()
+                        } else {
+                            format!("与 {} 条网页收藏", web_hits.len())
+                        },
+                        hits[0].name
+                    );
+                }
+            }
+        }
+    }
+
     // Optional: auto-generate AI content briefs for top unindexed hits (up to 3 per call)
     if auto_brief_unindexed {
         let mut briefed = 0usize;
@@ -968,7 +1747,8 @@ pub async fn smart_find_files(
                 break;
             }
             if !hit.ai_analyzed && hit.brief.is_empty() {
-                if let Ok(ent) = inspect_and_brief_file(cfg, Path::new(&hit.path), false, true).await {
+                if let Ok(ent) = inspect_and_brief_file(cfg, Path::new(&hit.path), false, true).await
+                {
                     hit.brief = ent.summary;
                     hit.doc_type = ent.doc_type;
                     hit.key_points = ent.key_points;
@@ -988,6 +1768,13 @@ pub async fn smart_find_files(
         indexed_count: map.len(),
         hits,
         elapsed_ms: t0.elapsed().as_millis(),
+        ai_used,
+        ai_model,
+        ai_intent,
+        expanded_terms,
+        ai_answer,
+        ai_note,
+        web_hits,
     })
 }
 
@@ -1118,6 +1905,20 @@ mod tests {
     fn test_tokenize_query_chinese_and_english() {
         let toks = tokenize_query("信号与系统 作业, FFT/报告");
         assert_eq!(toks, vec!["信号与系统", "作业", "fft", "报告"]);
+    }
+
+    #[test]
+    fn test_merge_unique_terms_dedups_and_filters() {
+        let base = vec!["考研".to_string(), "简历".to_string()];
+        let extra = vec![
+            "考研".to_string(),
+            "复试".to_string(),
+            "CV".to_string(),
+            "a".to_string(),
+            "cv".to_string(),
+        ];
+        let merged = merge_unique_terms(&base, &extra);
+        assert_eq!(merged, vec!["复试", "CV"]);
     }
 
     #[test]

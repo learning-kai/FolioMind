@@ -17,7 +17,7 @@ import {
   Sun,
   X,
 } from "lucide-react";
-import type { FileSearchHit, NavTab, SavedWebsite } from "../types";
+import type { FileSearchHit, NavTab, SavedWebsite, WebSearchHit } from "../types";
 import { api } from "../lib/api";
 
 interface CommandPaletteProps {
@@ -71,16 +71,24 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
   const [query, setQuery] = useState("");
   const [activeIndex, setActiveIndex] = useState(0);
   const [fileHits, setFileHits] = useState<FileSearchHit[]>([]);
+  const [aiWebHits, setAiWebHits] = useState<WebSearchHit[]>([]);
+  const [aiAnswer, setAiAnswer] = useState<string>("");
+  const [aiExpanded, setAiExpanded] = useState<string[]>([]);
   const [websites, setWebsites] = useState<SavedWebsite[]>([]);
   const [searchingFiles, setSearchingFiles] = useState(false);
+  const [aiSearching, setAiSearching] = useState(false);
   const [clippingUrl, setClippingUrl] = useState(false);
   const inputRef = useRef<HTMLInputElement>(null);
+  const reqSeqRef = useRef(0);
 
   useEffect(() => {
     if (!open) return;
     setQuery("");
     setActiveIndex(0);
     setFileHits([]);
+    setAiWebHits([]);
+    setAiAnswer("");
+    setAiExpanded([]);
     setTimeout(() => inputRef.current?.focus(), 20);
     api
       .listSavedWebsites()
@@ -88,28 +96,66 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
       .catch(() => {});
   }, [open]);
 
-  // Debounced live file search (Folder DNA + AI Briefs)
+  const runAiSemanticSearch = async (rawQ?: string) => {
+    const q = (rawQ ?? query).trim();
+    if (!q || looksLikeUrl(q) || aiSearching) return;
+    const seq = ++reqSeqRef.current;
+    setAiSearching(true);
+    try {
+      const res = await api.smartFindFiles(q, {
+        deepContentScan: true,
+        autoBriefUnindexed: false,
+        useAiSemantic: true,
+        includeWebsites: true,
+        limit: 8,
+      });
+      if (seq !== reqSeqRef.current) return;
+      setFileHits(res.hits);
+      setAiWebHits(res.web_hits ?? []);
+      setAiAnswer(res.ai_answer || res.ai_note || "");
+      setAiExpanded(res.expanded_terms ?? []);
+      setActiveIndex(0);
+    } catch (e) {
+      if (seq === reqSeqRef.current) {
+        onNotify(`AI 语义搜索失败：${String(e)}`);
+      }
+    } finally {
+      if (seq === reqSeqRef.current) {
+        setAiSearching(false);
+      }
+    }
+  };
+
+  // Debounced live fast file search (Folder DNA + AI Briefs)
   useEffect(() => {
     if (!open) return;
     const q = query.trim();
+    setAiAnswer("");
+    setAiExpanded([]);
+    setAiWebHits([]);
     if (q.length < 1 || looksLikeUrl(q)) {
+      reqSeqRef.current += 1;
       setFileHits([]);
       setSearchingFiles(false);
       return;
     }
     setSearchingFiles(true);
+    const seq = ++reqSeqRef.current;
     const timer = setTimeout(async () => {
       try {
         const res = await api.smartFindFiles(q, {
           deepContentScan: false,
           autoBriefUnindexed: false,
+          useAiSemantic: false,
+          includeWebsites: false,
           limit: 6,
         });
+        if (seq !== reqSeqRef.current) return;
         setFileHits(res.hits);
       } catch {
-        setFileHits([]);
+        if (seq === reqSeqRef.current) setFileHits([]);
       } finally {
-        setSearchingFiles(false);
+        if (seq === reqSeqRef.current) setSearchingFiles(false);
       }
     }, 220);
     return () => clearTimeout(timer);
@@ -143,17 +189,32 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
           }
         },
       });
+    } else if (q.length >= 2) {
+      list.push({
+        id: "quick-ai-search",
+        group: "智能动作",
+        title: aiSearching ? `正在本地 AI 语义检索「${q}」...` : `AI 语义搜「${q}」`,
+        subtitle: "意图拆词 + 同义词扩展 + 本地文件与网页智库语义重排问答",
+        badge: "Shift+Enter",
+        icon: aiSearching ? (
+          <Loader2 size={15} color="var(--seal-red)" className="spin-icon" />
+        ) : (
+          <Sparkles size={15} color="var(--seal-red)" />
+        ),
+        onRun: () => runAiSemanticSearch(q),
+      });
     }
 
-    // 2. Live matched files (Folder DNA + Brief)
+    // 2. Live matched files (Folder DNA + Brief + optional AI Reason)
     for (const hit of fileHits) {
+      const subParts = [hit.ai_reason ? `✦ ${hit.ai_reason}` : "", hit.folder_dna, hit.brief]
+        .filter(Boolean)
+        .join(" · ");
       list.push({
         id: `file-${hit.path}`,
         group: "直达文件（目录DNA + 简述）",
         title: hit.name,
-        subtitle: hit.brief
-          ? `${hit.folder_dna} · ${hit.brief}`
-          : hit.folder_dna,
+        subtitle: subParts,
         badge: hit.matched_in[0] || hit.doc_type,
         icon: <FileText size={15} color="var(--cobalt)" />,
         onRun: () => {
@@ -167,8 +228,27 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
       });
     }
 
-    // 3. Matched saved websites
-    if (qLow.length > 0) {
+    // 3. Matched saved websites (prefer AI semantic web hits when available)
+    if (aiWebHits.length > 0) {
+      for (const w of aiWebHits.slice(0, 4)) {
+        list.push({
+          id: `ai-web-${w.id}`,
+          group: "网页智库",
+          title: w.title,
+          subtitle: `${w.ai_reason ? `✦ ${w.ai_reason} · ` : ""}${w.domain} · ${w.summary}`,
+          badge: w.matched_in[0] || w.category,
+          icon: <ExternalLink size={15} color="var(--sage)" />,
+          onRun: () => {
+            api.openPath(w.url);
+            onClose();
+          },
+          onAltRun: () => {
+            if (w.markdown_path) api.openPath(w.markdown_path);
+            onClose();
+          },
+        });
+      }
+    } else if (qLow.length > 0) {
       const matchedWebs = websites
         .filter(
           (w) =>
@@ -295,6 +375,8 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
   }, [
     query,
     fileHits,
+    aiWebHits,
+    aiSearching,
     websites,
     theme,
     onClose,
@@ -316,6 +398,11 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
     if (e.key === "Escape") {
       e.preventDefault();
       onClose();
+      return;
+    }
+    if (e.key === "Enter" && e.shiftKey && query.trim().length >= 2 && !looksLikeUrl(query)) {
+      e.preventDefault();
+      runAiSemanticSearch(query);
       return;
     }
     if (e.key === "ArrowDown") {
@@ -360,7 +447,7 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
         onKeyDown={handleKeyDown}
       >
         <div className="palette-input-row">
-          {searchingFiles || clippingUrl ? (
+          {searchingFiles || aiSearching || clippingUrl ? (
             <Loader2 size={16} color="var(--seal-red)" className="spin-icon" />
           ) : (
             <Search size={16} color="var(--seal-red)" />
@@ -368,7 +455,7 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
           <input
             ref={inputRef}
             className="palette-input"
-            placeholder="搜文件、搜目录 DNA 与简述、搜收藏网站、执行动作，或直接粘贴网址收录..."
+            placeholder="搜文件/目录DNA/网页，按 Shift+Enter 启动 AI 语义搜，或直接粘贴网址收录..."
             value={query}
             onChange={(e) => setQuery(e.target.value)}
           />
@@ -383,6 +470,21 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
           )}
           <kbd className="kbd-chip">Esc</kbd>
         </div>
+
+        {aiAnswer && (
+          <div className="palette-ai-banner">
+            <div style={{ display: "flex", alignItems: "center", gap: 6, fontWeight: 600, color: "var(--seal-red)", marginBottom: 3 }}>
+              <Sparkles size={13} />
+              <span>AI 语义检索结论</span>
+            </div>
+            <div>{aiAnswer}</div>
+            {aiExpanded.length > 0 && (
+              <div style={{ marginTop: 4, fontSize: 11, color: "var(--ink-secondary)" }}>
+                扩展语义词：{aiExpanded.slice(0, 6).join(" · ")}
+              </div>
+            )}
+          </div>
+        )}
 
         <div className="palette-list">
           {grouped.length === 0 ? (

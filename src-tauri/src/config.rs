@@ -1,7 +1,23 @@
 use crate::models::AppConfig;
 use anyhow::{Context, Result};
+use reqwest::Client;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
+use std::time::Duration;
+
+/// Process-wide shared HTTP client with connection pooling and TCP keep-alive.
+/// Eliminates repeated rustls root-cert initialization and TLS handshakes per call.
+pub fn shared_http_client() -> &'static Client {
+    static CLIENT: OnceLock<Client> = OnceLock::new();
+    CLIENT.get_or_init(|| {
+        Client::builder()
+            .pool_max_idle_per_host(8)
+            .tcp_keepalive(Some(Duration::from_secs(60)))
+            .build()
+            .unwrap_or_else(|_| Client::new())
+    })
+}
 
 pub const DEFAULT_RULES_TEMPLATE: &str = r#"# Personal Profile, Archiving Rules & AI Permanent Memory
 

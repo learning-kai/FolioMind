@@ -9,9 +9,11 @@ import {
   Edit3,
   ExternalLink,
   FileText,
+  FolderOpen,
   Globe,
   Loader2,
   Plus,
+  Puzzle,
   RefreshCw,
   Search,
   Sparkles,
@@ -45,6 +47,8 @@ export const WebVaultPanel: React.FC<WebVaultPanelProps> = ({ liveStage, onNotif
   const [editCategory, setEditCategory] = useState("");
   const [editTags, setEditTags] = useState("");
   const [savingEdit, setSavingEdit] = useState(false);
+  const [extGuideOpen, setExtGuideOpen] = useState(false);
+  const [extInfo, setExtInfo] = useState<{ endpoint: string; extension_dir: string } | null>(null);
 
   const loadList = async () => {
     setLoading(true);
@@ -60,6 +64,22 @@ export const WebVaultPanel: React.FC<WebVaultPanelProps> = ({ liveStage, onNotif
 
   useEffect(() => {
     loadList();
+    api
+      .getBrowserExtensionInfo()
+      .then((info) => setExtInfo({ endpoint: info.endpoint, extension_dir: info.extension_dir }))
+      .catch(() => {});
+    let unlisten: (() => void) | undefined;
+    api
+      .onWebClipped((saved) => {
+        setItems((prev) => [saved, ...prev.filter((x) => x.id !== saved.id)]);
+        onNotify(`浏览器插件已收录：${saved.title}`);
+      })
+      .then((fn) => {
+        unlisten = fn;
+      });
+    return () => {
+      unlisten?.();
+    };
   }, []);
 
   const categories = useMemo(() => {
@@ -78,24 +98,37 @@ export const WebVaultPanel: React.FC<WebVaultPanelProps> = ({ liveStage, onNotif
     return ["全部", ...Array.from(set)];
   }, [items]);
 
+  const searchHaystacks = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const it of items) {
+      map.set(
+        it.id,
+        [
+          it.title,
+          it.domain,
+          it.summary,
+          it.user_note,
+          it.category,
+          it.site_type,
+          ...it.tags,
+          ...it.key_points,
+        ]
+          .join("\n")
+          .toLowerCase()
+      );
+    }
+    return map;
+  }, [items]);
+
   const filteredItems = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
     return items.filter((it) => {
       if (selectedCategory !== "全部" && it.category !== selectedCategory) return false;
       if (selectedType !== "全部" && it.site_type !== selectedType) return false;
       if (!q) return true;
-      return (
-        it.title.toLowerCase().includes(q) ||
-        it.domain.toLowerCase().includes(q) ||
-        it.summary.toLowerCase().includes(q) ||
-        it.user_note.toLowerCase().includes(q) ||
-        it.category.toLowerCase().includes(q) ||
-        it.site_type.toLowerCase().includes(q) ||
-        it.tags.some((t) => t.toLowerCase().includes(q)) ||
-        it.key_points.some((p) => p.toLowerCase().includes(q))
-      );
+      return (searchHaystacks.get(it.id) || "").includes(q);
     });
-  }, [items, searchQuery, selectedCategory, selectedType]);
+  }, [items, searchHaystacks, searchQuery, selectedCategory, selectedType]);
 
   const aiAnalyzedCount = useMemo(
     () => items.filter((it) => it.ai_analyzed).length,
@@ -201,12 +234,66 @@ export const WebVaultPanel: React.FC<WebVaultPanelProps> = ({ liveStage, onNotif
             <span className="web-stat-sep">·</span>
             <span>AI 已识别 {aiAnalyzedCount}</span>
           </div>
+          <button
+            className="btn btn-sm"
+            onClick={() => setExtGuideOpen((v) => !v)}
+            title="安装 Edge / Chrome 网页智库浏览器插件"
+          >
+            <Puzzle size={13} />
+            <span>Edge / Chrome 插件</span>
+          </button>
           <button className="btn btn-sm" onClick={loadList} disabled={loading}>
             <RefreshCw size={13} />
             <span>刷新</span>
           </button>
         </div>
       </header>
+
+      {extGuideOpen && (
+        <section className="card" style={{ marginBottom: 16, borderColor: "var(--seal-red)" }}>
+          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 8 }}>
+            <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+              <Puzzle size={16} color="var(--seal-red)" />
+              <strong className="font-serif" style={{ fontSize: 15 }}>
+                Edge / Chrome 网页智库插件（小白 3 步零配置安装）
+              </strong>
+            </div>
+            <button className="btn btn-ghost btn-sm" onClick={() => setExtGuideOpen(false)}>
+              <X size={14} />
+            </button>
+          </div>
+          <div style={{ fontSize: 13, color: "var(--ink-secondary)", lineHeight: 1.75 }}>
+            <div>1. 点击下方按钮打开 <code>browser-extension</code> 插件文件夹。</div>
+            <div>
+              2. 在 Edge 地址栏打开 <code>edge://extensions</code>（Chrome 打开 <code>chrome://extensions</code>），开启<strong>「开发人员模式」</strong>。
+            </div>
+            <div>
+              3. 点击<strong>「加载解压缩的扩展」</strong>并选中该文件夹即可。本机桥接服务已自动运行于 <code>{extInfo?.endpoint || "127.0.0.1:41937"}</code>，支持一键收藏、右键秒存、快捷键 <code>Alt+Shift+S</code> 与查智库。
+            </div>
+          </div>
+          <div style={{ display: "flex", alignItems: "center", gap: 10, marginTop: 12, flexWrap: "wrap" }}>
+            <button
+              className="btn btn-primary btn-sm"
+              onClick={async () => {
+                try {
+                  const dir = await api.openBrowserExtensionFolder();
+                  onNotify(`已打开插件文件夹：${dir}`);
+                } catch (e) {
+                  onNotify(`打开插件文件夹失败：${String(e)}`);
+                }
+              }}
+            >
+              <FolderOpen size={13} />
+              <span>打开插件文件夹</span>
+            </button>
+            {extInfo?.extension_dir && (
+              <span className="font-mono" style={{ fontSize: 11.5, color: "var(--ink-muted)" }}>
+                {extInfo.extension_dir}
+              </span>
+            )}
+          </div>
+        </section>
+      )}
 
       {/* Capture Form Card */}
       <section className="card web-capture-card">

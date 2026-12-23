@@ -229,6 +229,25 @@ pub struct FileSearchHit {
     pub size_bytes: u64,
     pub modified_at: String,
     pub ai_analyzed: bool,
+    #[serde(default)]
+    pub ai_reason: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WebSearchHit {
+    pub id: String,
+    pub title: String,
+    pub url: String,
+    pub domain: String,
+    pub category: String,
+    pub site_type: String,
+    pub summary: String,
+    pub tags: Vec<String>,
+    pub markdown_path: Option<String>,
+    pub matched_in: Vec<String>,
+    pub score: f64,
+    #[serde(default)]
+    pub ai_reason: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -238,6 +257,20 @@ pub struct FileSearchResponse {
     pub indexed_count: usize,
     pub hits: Vec<FileSearchHit>,
     pub elapsed_ms: u128,
+    #[serde(default)]
+    pub ai_used: bool,
+    #[serde(default)]
+    pub ai_model: String,
+    #[serde(default)]
+    pub ai_intent: String,
+    #[serde(default)]
+    pub expanded_terms: Vec<String>,
+    #[serde(default)]
+    pub ai_answer: String,
+    #[serde(default)]
+    pub ai_note: Option<String>,
+    #[serde(default)]
+    pub web_hits: Vec<WebSearchHit>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

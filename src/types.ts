@@ -259,6 +259,22 @@ export interface FileSearchHit {
   size_bytes: number;
   modified_at: string;
   ai_analyzed: boolean;
+  ai_reason?: string;
+}
+
+export interface WebSearchHit {
+  id: string;
+  title: string;
+  url: string;
+  domain: string;
+  category: string;
+  site_type: string;
+  summary: string;
+  tags: string[];
+  markdown_path?: string | null;
+  matched_in: string[];
+  score: number;
+  ai_reason?: string;
 }
 
 export interface FileSearchResponse {
@@ -267,6 +283,13 @@ export interface FileSearchResponse {
   indexed_count: number;
   hits: FileSearchHit[];
   elapsed_ms: number;
+  ai_used?: boolean;
+  ai_model?: string;
+  ai_intent?: string;
+  expanded_terms?: string[];
+  ai_answer?: string;
+  ai_note?: string | null;
+  web_hits?: WebSearchHit[];
 }
 
 export interface FolderFileBrief {

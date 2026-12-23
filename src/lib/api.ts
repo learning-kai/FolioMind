@@ -103,6 +103,8 @@ export const api = {
       rootDir?: string | null;
       deepContentScan?: boolean;
       autoBriefUnindexed?: boolean;
+      useAiSemantic?: boolean;
+      includeWebsites?: boolean;
       limit?: number;
     }
   ) =>
@@ -111,6 +113,8 @@ export const api = {
       rootDir: opts?.rootDir ?? null,
       deepContentScan: opts?.deepContentScan ?? true,
       autoBriefUnindexed: opts?.autoBriefUnindexed ?? false,
+      useAiSemantic: opts?.useAiSemantic ?? false,
+      includeWebsites: opts?.includeWebsites ?? (opts?.useAiSemantic ?? false),
       limit: opts?.limit ?? 30,
     }),
   inspectFile: (path: string, forceRefresh = true, writeSidecar = true) =>
@@ -149,8 +153,21 @@ export const api = {
     return Array.isArray(res) ? res : [res];
   },
 
+  getBrowserExtensionInfo: () =>
+    invoke<{ host: string; port: number; endpoint: string; extension_dir: string }>(
+      "get_browser_extension_info_cmd"
+    ),
+  openBrowserExtensionFolder: () =>
+    invoke<string>("open_browser_extension_folder_cmd"),
+
   onLiveEvent: (cb: (ev: LiveEventPayload) => void): Promise<UnlistenFn> =>
     listen<LiveEventPayload>("foliomind://event", (e) => cb(e.payload)),
+
+  onWebClipped: (cb: (item: SavedWebsite) => void): Promise<UnlistenFn> =>
+    listen<SavedWebsite>("foliomind://web-clipped", (e) => cb(e.payload)),
+
+  onNavigate: (cb: (tab: string) => void): Promise<UnlistenFn> =>
+    listen<string>("foliomind://navigate", (e) => cb(e.payload)),
 
   onUpdateProgress: (cb: (ev: UpdateProgressPayload) => void): Promise<UnlistenFn> =>
     listen<UpdateProgressPayload>("foliomind://update-progress", (e) => cb(e.payload)),

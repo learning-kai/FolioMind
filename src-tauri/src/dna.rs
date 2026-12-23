@@ -125,8 +125,9 @@ pub fn build_focused_folder_dna(
     cfg: &AppConfig,
     batch_texts: &[String],
 ) -> (Vec<String>, Vec<String>) {
+    static TOKEN_RE: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
+    let token_re = TOKEN_RE.get_or_init(|| Regex::new(r"[\u4e00-\u9fff]{2,}|[a-z0-9]{3,}").unwrap());
     let batch_blob = batch_texts.join(" ").to_lowercase();
-    let token_re = Regex::new(r"[\u4e00-\u9fff]{2,}|[a-z0-9]{3,}").unwrap();
     let knowledge = load_knowledge_map();
 
     let sync_root = Path::new(&cfg.sync_root);

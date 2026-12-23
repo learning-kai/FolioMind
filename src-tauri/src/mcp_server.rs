@@ -119,15 +119,17 @@ pub fn exposed_tools() -> Vec<ExposedToolSpec> {
         },
         ExposedToolSpec {
             name: "foliomind_smart_find".into(),
-            description: "Smart multi-signal file finder across Cloud Sync, Local Projects, and Inbox (or custom root_dir). Matches filenames, Folder DNA paths, AI content briefs, tags, entities, and optional deep document text peeking, returning exact paths with Folder DNA and document briefs.".into(),
+            description: "AI-powered semantic & multi-signal search across local files (Cloud Sync, Local Projects, Inbox) and Saved Websites (网页智库). Supports local Ollama intent expansion, synonym recall, semantic reranking with per-hit reasons, synthesized AI answers, Folder DNA, document briefs, and deep text peeking.".into(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
-                    "query": { "type": "string", "description": "Keywords, topic, or natural-language search query (space/comma separated terms supported)" },
-                    "root_dir": { "type": "string", "description": "Optional custom directory to restrict search" },
+                    "query": { "type": "string", "description": "Natural-language question, topic, or keywords to search" },
+                    "root_dir": { "type": "string", "description": "Optional custom directory to restrict file search" },
+                    "use_ai_semantic": { "type": "boolean", "description": "If true (default), uses local Ollama for query intent expansion, semantic reranking, per-hit reasons, and synthesized answer (gracefully degrades if Ollama is offline)" },
+                    "include_websites": { "type": "boolean", "description": "If true (default), also searches FolioMind Saved Websites (网页智库) alongside local files" },
                     "deep_content_scan": { "type": "boolean", "description": "If true (default), peeks inside unindexed PDF/Word/PPT/Excel/Markdown/code files when filename/index has no match" },
                     "auto_brief_unindexed": { "type": "boolean", "description": "If true, automatically calls local AI to generate briefs for top unindexed matched files" },
-                    "limit": { "type": "integer", "description": "Maximum results to return (default 20, max 60)" }
+                    "limit": { "type": "integer", "description": "Maximum file results to return (default 20, max 60)" }
                 },
                 "required": ["query"]
             }),
@@ -433,6 +435,14 @@ async fn dispatch_tool_call(name: &str, args: &Value) -> Result<String> {
         "foliomind_smart_find" => {
             let query = args.get("query").and_then(|v| v.as_str()).unwrap_or("");
             let root_dir = args.get("root_dir").and_then(|v| v.as_str());
+            let use_ai = args
+                .get("use_ai_semantic")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(true);
+            let include_websites = args
+                .get("include_websites")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(true);
             let deep = args
                 .get("deep_content_scan")
                 .and_then(|v| v.as_bool())
@@ -442,7 +452,18 @@ async fn dispatch_tool_call(name: &str, args: &Value) -> Result<String> {
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false);
             let limit = args.get("limit").and_then(|v| v.as_u64()).unwrap_or(20) as usize;
-            let res = file_intel::smart_find_files(&cfg, query, root_dir, deep, auto_brief, limit).await?;
+            let res = file_intel::smart_find_files_ex(
+                &cfg,
+                query,
+                root_dir,
+                deep,
+                auto_brief,
+                use_ai,
+                include_websites,
+                limit,
+                |_| {},
+            )
+            .await?;
             Ok(serde_json::to_string_pretty(&res)?)
         }
         "foliomind_inspect_file" => {

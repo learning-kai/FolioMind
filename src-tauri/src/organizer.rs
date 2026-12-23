@@ -61,8 +61,10 @@ pub fn is_ignored_inbox_name(name: &str) -> bool {
 }
 
 pub fn sanitize_name(name: &str, is_filename: bool) -> String {
-    let bad_re = Regex::new(r#"[<>:"|?*\r\n\t/\\]+"#).unwrap();
-    let ws_re = Regex::new(r"\s+").unwrap();
+    static BAD_RE: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
+    static WS_RE: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
+    let bad_re = BAD_RE.get_or_init(|| Regex::new(r#"[<>:"|?*\r\n\t/\\]+"#).unwrap());
+    let ws_re = WS_RE.get_or_init(|| Regex::new(r"\s+").unwrap());
     let cleaned = bad_re.replace_all(name.trim(), "_");
     let cleaned = ws_re.replace_all(&cleaned, " ");
     let mut s = cleaned.trim_matches(|c| c == ' ' || c == '.').to_string();
@@ -92,7 +94,8 @@ pub fn sanitize_name(name: &str, is_filename: bool) -> String {
 }
 
 pub fn clean_browser_copy_suffix(name: &str, is_dir: bool) -> String {
-    let re = Regex::new(r"\s*(?:\(\d+\)|（\d+）|-\s*副本|副本)\s*$").unwrap();
+    static COPY_RE: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
+    let re = COPY_RE.get_or_init(|| Regex::new(r"\s*(?:\(\d+\)|（\d+）|-\s*副本|副本)\s*$").unwrap());
     if is_dir {
         let out = re.replace(name, "").trim().to_string();
         return if out.is_empty() { name.to_string() } else { out };

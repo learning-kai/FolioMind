@@ -197,10 +197,10 @@ pub fn extract_legacy_ole(path: &Path, max_chars: usize) -> String {
         }
     }
 
-    let run_re =
-        Regex::new(r"[\u4e00-\u9fffA-Za-z0-9，。、；：（）()《》【】\-_ \t]{8,}").unwrap();
-    let cjk_re = Regex::new(r"[\u4e00-\u9fff]").unwrap();
-    let asc_re = Regex::new(r"[A-Za-z0-9]").unwrap();
+    static RUN_RE: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
+    let run_re = RUN_RE.get_or_init(|| {
+        Regex::new(r"[\u4e00-\u9fffA-Za-z0-9，。、；：（）()《》【】\-_ \t]{8,}").unwrap()
+    });
 
     let mut candidates: Vec<String> = Vec::new();
     for sp in stream_paths {
@@ -225,8 +225,17 @@ pub fn extract_legacy_ole(path: &Path, max_chars: usize) -> String {
             let mut good = Vec::new();
             for m in run_re.find_iter(&decoded) {
                 let r = m.as_str().trim();
-                let cjk = cjk_re.find_iter(r).count();
-                let asc = asc_re.find_iter(r).count();
+                let (mut cjk, mut asc) = (0usize, 0usize);
+                for ch in r.chars() {
+                    if ('\u{4e00}'..='\u{9fff}').contains(&ch) {
+                        cjk += 1;
+                    } else if ch.is_ascii_alphanumeric() {
+                        asc += 1;
+                    }
+                    if cjk >= 3 || asc >= 12 {
+                        break;
+                    }
+                }
                 if cjk >= 3 || asc >= 12 {
                     good.push(r.to_string());
                 }
@@ -239,7 +248,13 @@ pub fn extract_legacy_ole(path: &Path, max_chars: usize) -> String {
 
     candidates
         .into_iter()
-        .max_by_key(|s| cjk_re.find_iter(s).count() * 3 + s.len().min(2000))
+        .max_by_key(|s| {
+            s.chars()
+                .filter(|ch| ('\u{4e00}'..='\u{9fff}').contains(ch))
+                .count()
+                * 3
+                + s.len().min(2000)
+        })
         .map(|s| truncate_chars(&s, max_chars))
         .unwrap_or_default()
 }

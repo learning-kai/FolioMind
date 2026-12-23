@@ -109,7 +109,12 @@ pub fn decode_html_entities(input: &str) -> String {
         .replace("&ldquo;", "“")
         .replace("&rdquo;", "”");
 
-    if let Ok(re_dec) = Regex::new(r"&#(\d{1,7});") {
+    static RE_DEC: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
+    static RE_HEX: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
+    let re_dec = RE_DEC.get_or_init(|| Regex::new(r"&#(\d{1,7});").unwrap());
+    let re_hex = RE_HEX.get_or_init(|| Regex::new(r"(?i)&#x([0-9a-f]{1,6});").unwrap());
+
+    if s.contains("&#") {
         s = re_dec
             .replace_all(&s, |caps: &regex::Captures| {
                 caps.get(1)
@@ -119,8 +124,6 @@ pub fn decode_html_entities(input: &str) -> String {
                     .unwrap_or_else(|| caps[0].to_string())
             })
             .into_owned();
-    }
-    if let Ok(re_hex) = Regex::new(r"(?i)&#x([0-9a-f]{1,6});") {
         s = re_hex
             .replace_all(&s, |caps: &regex::Captures| {
                 caps.get(1)
@@ -132,6 +135,11 @@ pub fn decode_html_entities(input: &str) -> String {
             .into_owned();
     }
     s
+}
+
+fn strip_tags_re() -> &'static Regex {
+    static RE: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"(?is)<[^>]+>").unwrap())
 }
 
 fn extract_meta_content(html: &str, attr_key: &str, attr_val: &str) -> Option<String> {
@@ -162,7 +170,7 @@ fn extract_tag_text(html: &str, tag: &str) -> Option<String> {
     let re = Regex::new(&pat).ok()?;
     let caps = re.captures(html)?;
     let inner = caps.get(1)?.as_str();
-    let strip = Regex::new(r"(?is)<[^>]+>").ok()?;
+    let strip = strip_tags_re();
     let clean = decode_html_entities(&strip.replace_all(inner, " "))
         .split_whitespace()
         .collect::<Vec<_>>()
@@ -175,12 +183,9 @@ fn extract_tag_text(html: &str, tag: &str) -> Option<String> {
 }
 
 fn extract_headings(html: &str) -> Vec<String> {
-    let Ok(re) = Regex::new(r"(?is)<h([1-3])\b[^>]*>(.*?)</h[1-3]>") else {
-        return Vec::new();
-    };
-    let Ok(strip) = Regex::new(r"(?is)<[^>]+>") else {
-        return Vec::new();
-    };
+    static HEADINGS_RE: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
+    let re = HEADINGS_RE.get_or_init(|| Regex::new(r"(?is)<h([1-3])\b[^>]*>(.*?)</h[1-3]>").unwrap());
+    let strip = strip_tags_re();
     let mut out = Vec::new();
     for caps in re.captures_iter(html) {
         if out.len() >= 18 {
@@ -201,43 +206,51 @@ fn extract_headings(html: &str) -> Vec<String> {
 }
 
 pub fn html_to_clean_text(html: &str) -> String {
+    static CONTAINER_RES: std::sync::OnceLock<Vec<Regex>> = std::sync::OnceLock::new();
+    static NOISE_RES: std::sync::OnceLock<Vec<Regex>> = std::sync::OnceLock::new();
+    static CMT_RE: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
+    static BLOCK_RE: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
+
+    let containers = CONTAINER_RES.get_or_init(|| {
+        ["article", "main"]
+            .iter()
+            .filter_map(|c| Regex::new(&format!(r"(?is)<{c}\b[^>]*>(.*?)</{c}>")).ok())
+            .collect()
+    });
+    let noises = NOISE_RES.get_or_init(|| {
+        [
+            "script", "style", "noscript", "svg", "iframe", "canvas", "template", "nav", "footer",
+            "aside", "form",
+        ]
+        .iter()
+        .filter_map(|t| Regex::new(&format!(r"(?is)<{t}\b[^>]*>.*?</{t}>")).ok())
+        .collect()
+    });
+    let re_cmt = CMT_RE.get_or_init(|| Regex::new(r"(?is)<!--.*?-->").unwrap());
+    let re_block = BLOCK_RE.get_or_init(|| {
+        Regex::new(r"(?i)</?(p|div|section|article|br|li|tr|h1|h2|h3|h4|h5|h6|blockquote|pre|hr)\b[^>]*>")
+            .unwrap()
+    });
+    let re_tags = strip_tags_re();
+
     let mut working = html.to_string();
-    for container in ["article", "main"] {
-        let pat = format!(r"(?is)<{container}\b[^>]*>(.*?)</{container}>");
-        if let Ok(re) = Regex::new(&pat) {
-            if let Some(caps) = re.captures(html) {
-                if let Some(m) = caps.get(1) {
-                    if m.as_str().len() > 600 {
-                        working = m.as_str().to_string();
-                        break;
-                    }
+    for re in containers {
+        if let Some(caps) = re.captures(html) {
+            if let Some(m) = caps.get(1) {
+                if m.as_str().len() > 600 {
+                    working = m.as_str().to_string();
+                    break;
                 }
             }
         }
     }
 
-    for noise_tag in [
-        "script", "style", "noscript", "svg", "iframe", "canvas", "template", "nav", "footer",
-        "aside", "form",
-    ] {
-        let pat = format!(r"(?is)<{noise_tag}\b[^>]*>.*?</{noise_tag}>");
-        if let Ok(re) = Regex::new(&pat) {
-            working = re.replace_all(&working, "\n").into_owned();
-        }
+    for re in noises {
+        working = re.replace_all(&working, "\n").into_owned();
     }
-    if let Ok(re_cmt) = Regex::new(r"(?is)<!--.*?-->") {
-        working = re_cmt.replace_all(&working, " ").into_owned();
-    }
-
-    if let Ok(re_block) = Regex::new(
-        r"(?i)</?(p|div|section|article|br|li|tr|h1|h2|h3|h4|h5|h6|blockquote|pre|hr)\b[^>]*>",
-    ) {
-        working = re_block.replace_all(&working, "\n").into_owned();
-    }
-
-    if let Ok(re_tags) = Regex::new(r"(?is)<[^>]+>") {
-        working = re_tags.replace_all(&working, " ").into_owned();
-    }
+    working = re_cmt.replace_all(&working, " ").into_owned();
+    working = re_block.replace_all(&working, "\n").into_owned();
+    working = re_tags.replace_all(&working, " ").into_owned();
 
     let decoded = decode_html_entities(&working);
 
@@ -479,10 +492,7 @@ async fn analyze_webpage_with_ollama(
         }
     );
 
-    let client = Client::builder()
-        .timeout(Duration::from_secs(120))
-        .build()
-        .unwrap_or_else(|_| Client::new());
+    let client = config::shared_http_client();
     let endpoint = format!("{}/api/chat", cfg.ollama_url.trim_end_matches('/'));
 
     let mut models_to_try = vec![cfg.brain_model.clone()];
@@ -508,7 +518,13 @@ async fn analyze_webpage_with_ollama(
             }
         });
 
-        match client.post(&endpoint).json(&payload).send().await {
+        match client
+            .post(&endpoint)
+            .timeout(Duration::from_secs(120))
+            .json(&payload)
+            .send()
+            .await
+        {
             Ok(resp) if resp.status().is_success() => {
                 if let Ok(v) = resp.json::<Value>().await {
                     let content = v
@@ -535,13 +551,62 @@ async fn analyze_webpage_with_ollama(
     Err(last_err)
 }
 
-pub fn load_websites() -> Vec<SavedWebsite> {
+#[derive(Default)]
+struct WebCache {
+    mtime_secs: u64,
+    file_len: u64,
+    items: std::sync::Arc<Vec<SavedWebsite>>,
+}
+
+fn web_cache() -> &'static std::sync::RwLock<WebCache> {
+    static CACHE: std::sync::OnceLock<std::sync::RwLock<WebCache>> = std::sync::OnceLock::new();
+    CACHE.get_or_init(|| std::sync::RwLock::new(WebCache::default()))
+}
+
+fn file_sig(path: &Path) -> (u64, u64) {
+    fs::metadata(path)
+        .ok()
+        .map(|m| {
+            let secs = m
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            (secs, m.len())
+        })
+        .unwrap_or((0, 0))
+}
+
+/// Zero-copy Arc read of saved websites with mtime+size validation.
+pub fn load_websites_arc() -> std::sync::Arc<Vec<SavedWebsite>> {
     let path = config::saved_websites_path();
-    let Ok(raw) = fs::read_to_string(&path) else {
-        return Vec::new();
-    };
-    let clean = raw.trim_start_matches('\u{feff}');
-    serde_json::from_str::<Vec<SavedWebsite>>(clean).unwrap_or_default()
+    let (mtime_secs, file_len) = file_sig(&path);
+    if let Ok(guard) = web_cache().read() {
+        if guard.mtime_secs == mtime_secs
+            && guard.file_len == file_len
+            && (file_len > 0 || guard.items.is_empty())
+        {
+            return std::sync::Arc::clone(&guard.items);
+        }
+    }
+    let parsed: Vec<SavedWebsite> = fs::read_to_string(&path)
+        .ok()
+        .and_then(|raw| {
+            serde_json::from_str::<Vec<SavedWebsite>>(raw.trim_start_matches('\u{feff}')).ok()
+        })
+        .unwrap_or_default();
+    let arc = std::sync::Arc::new(parsed);
+    if let Ok(mut guard) = web_cache().write() {
+        guard.mtime_secs = mtime_secs;
+        guard.file_len = file_len;
+        guard.items = std::sync::Arc::clone(&arc);
+    }
+    arc
+}
+
+pub fn load_websites() -> Vec<SavedWebsite> {
+    (*load_websites_arc()).clone()
 }
 
 pub fn save_websites(items: &[SavedWebsite]) -> Result<()> {
@@ -552,6 +617,12 @@ pub fn save_websites(items: &[SavedWebsite]) -> Result<()> {
     let body = serde_json::to_string_pretty(items)?;
     fs::write(&tmp, body).context("write temp saved_websites.json")?;
     fs::rename(&tmp, &path).context("replace saved_websites.json")?;
+    let (mtime_secs, file_len) = file_sig(&path);
+    if let Ok(mut guard) = web_cache().write() {
+        guard.mtime_secs = mtime_secs;
+        guard.file_len = file_len;
+        guard.items = std::sync::Arc::new(items.to_vec());
+    }
     Ok(())
 }
 
@@ -925,6 +996,352 @@ pub fn delete_website(cfg: &AppConfig, id: &str) -> Result<Vec<SavedWebsite>> {
     save_websites(&items)?;
     sync_web_vault_index(cfg, &items);
     Ok(items)
+}
+
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct BrowserClipInput {
+    pub url: String,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub site_name: String,
+    #[serde(default)]
+    pub author: String,
+    #[serde(default)]
+    pub favicon_url: String,
+    #[serde(default)]
+    pub cover_image: String,
+    #[serde(default)]
+    pub headings: Vec<String>,
+    #[serde(default)]
+    pub main_text: String,
+    #[serde(default)]
+    pub selected_text: String,
+    #[serde(default)]
+    pub user_note: String,
+    #[serde(default = "default_true")]
+    pub use_ai: bool,
+}
+
+pub fn find_existing_website(raw_url: &str) -> Option<SavedWebsite> {
+    let norm = normalize_url(raw_url).ok()?;
+    let items = load_websites_arc();
+    items
+        .iter()
+        .find(|i| i.url == norm || i.final_url == norm)
+        .cloned()
+}
+
+pub async fn clip_website_from_browser(
+    cfg: &AppConfig,
+    input: BrowserClipInput,
+) -> Result<SavedWebsite> {
+    let norm_url = normalize_url(&input.url)?;
+    let domain = extract_domain(&norm_url);
+    let origin = origin_of(&norm_url);
+
+    let trimmed_main = input.main_text.trim().to_string();
+    let trimmed_sel = input.selected_text.trim().to_string();
+
+    // Combine user note and highlighted selection if provided
+    let effective_note = match (input.user_note.trim(), trimmed_sel.as_str()) {
+        ("", "") => String::new(),
+        (note, "") => note.to_string(),
+        ("", sel) => format!("【网页摘录】{}", truncate_chars(sel, 500)),
+        (note, sel) => format!("{note}\n\n【网页摘录】{}", truncate_chars(sel, 500)),
+    };
+
+    // Prefer live rendered DOM text from Edge/Chrome (supports login-walled & SPA pages);
+    // fall back to backend HTTP fetch when browser sent no body (e.g. right-click link).
+    let page = if trimmed_main.chars().count() >= 80 || trimmed_sel.chars().count() >= 40 {
+        let combined_body = if !trimmed_sel.is_empty() && !trimmed_main.contains(&trimmed_sel) {
+            format!("【精选摘录】\n{trimmed_sel}\n\n{trimmed_main}")
+        } else if !trimmed_main.is_empty() {
+            trimmed_main
+        } else {
+            trimmed_sel
+        };
+        let word_count = combined_body.chars().filter(|c| !c.is_whitespace()).count();
+        let reading_minutes = ((word_count as f64) / 360.0).ceil().max(1.0) as usize;
+        let raw_title = if input.title.trim().is_empty() {
+            domain.clone()
+        } else {
+            input.title.trim().to_string()
+        };
+        let favicon_url = if !input.favicon_url.trim().is_empty() {
+            input.favicon_url.trim().to_string()
+        } else if !origin.is_empty() {
+            format!("{origin}/favicon.ico")
+        } else {
+            String::new()
+        };
+        let headings: Vec<String> = input
+            .headings
+            .into_iter()
+            .map(|h| h.trim().to_string())
+            .filter(|h| !h.is_empty())
+            .take(18)
+            .collect();
+
+        ExtractedWebpage {
+            url: norm_url.clone(),
+            final_url: norm_url,
+            domain: domain.clone(),
+            raw_title,
+            site_name: if input.site_name.trim().is_empty() {
+                domain
+            } else {
+                input.site_name.trim().to_string()
+            },
+            description: input.description.trim().to_string(),
+            keywords: String::new(),
+            author: input.author.trim().to_string(),
+            cover_image: input.cover_image.trim().to_string(),
+            favicon_url,
+            headings,
+            main_text: combined_body,
+            word_count,
+            reading_minutes,
+        }
+    } else {
+        match fetch_and_extract_webpage(&norm_url).await {
+            Ok(mut fetched) => {
+                if !input.title.trim().is_empty()
+                    && (fetched.raw_title.is_empty() || fetched.raw_title == fetched.domain)
+                {
+                    fetched.raw_title = input.title.trim().to_string();
+                }
+                if !trimmed_sel.is_empty() {
+                    fetched.main_text = format!("【精选摘录】\n{trimmed_sel}\n\n{}", fetched.main_text);
+                }
+                fetched
+            }
+            Err(_) => {
+                let raw_title = if input.title.trim().is_empty() {
+                    domain.clone()
+                } else {
+                    input.title.trim().to_string()
+                };
+                let body = if !trimmed_sel.is_empty() {
+                    trimmed_sel
+                } else {
+                    input.description.trim().to_string()
+                };
+                let word_count = body.chars().filter(|c| !c.is_whitespace()).count();
+                ExtractedWebpage {
+                    url: norm_url.clone(),
+                    final_url: norm_url,
+                    domain: domain.clone(),
+                    raw_title,
+                    site_name: domain,
+                    description: input.description.trim().to_string(),
+                    keywords: String::new(),
+                    author: input.author.trim().to_string(),
+                    cover_image: input.cover_image.trim().to_string(),
+                    favicon_url: if !input.favicon_url.trim().is_empty() {
+                        input.favicon_url.trim().to_string()
+                    } else if !origin.is_empty() {
+                        format!("{origin}/favicon.ico")
+                    } else {
+                        String::new()
+                    },
+                    headings: input.headings,
+                    main_text: body,
+                    word_count,
+                    reading_minutes: 1,
+                }
+            }
+        }
+    };
+
+    let mut items = load_websites();
+    let existing_cats: Vec<String> = items
+        .iter()
+        .map(|i| i.category.clone())
+        .filter(|c| !c.trim().is_empty())
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+
+    let (
+        title,
+        site_type,
+        category,
+        summary,
+        key_points,
+        tags,
+        language,
+        ai_analyzed,
+        ai_model,
+        ai_error,
+    ) = if input.use_ai {
+        match analyze_webpage_with_ollama(cfg, &page, &effective_note, &existing_cats).await {
+            Ok((ai, model_used)) => {
+                let (fb_type, fb_cat) = infer_fallback_type(&page.domain, &page.final_url);
+                let title = if ai.title.trim().is_empty() {
+                    page.raw_title.clone()
+                } else {
+                    ai.title.trim().to_string()
+                };
+                let site_type = if ai.site_type.trim().is_empty() {
+                    fb_type.to_string()
+                } else {
+                    ai.site_type.trim().to_string()
+                };
+                let category = if ai.category.trim().is_empty() {
+                    fb_cat.to_string()
+                } else {
+                    ai.category.trim().to_string()
+                };
+                let summary = if ai.summary.trim().is_empty() {
+                    if !page.description.is_empty() {
+                        page.description.clone()
+                    } else {
+                        truncate_chars(&page.main_text, 180)
+                    }
+                } else {
+                    ai.summary.trim().to_string()
+                };
+                let key_points: Vec<String> = ai
+                    .key_points
+                    .into_iter()
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .take(6)
+                    .collect();
+                let tags: Vec<String> = ai
+                    .tags
+                    .into_iter()
+                    .map(|s| s.trim().trim_start_matches('#').to_string())
+                    .filter(|s| !s.is_empty())
+                    .take(8)
+                    .collect();
+                let language = if ai.language.trim().is_empty() {
+                    "zh".to_string()
+                } else {
+                    ai.language.trim().to_string()
+                };
+                (
+                    title,
+                    site_type,
+                    category,
+                    summary,
+                    key_points,
+                    tags,
+                    language,
+                    true,
+                    model_used,
+                    None,
+                )
+            }
+            Err(e) => {
+                let (fb_type, fb_cat) = infer_fallback_type(&page.domain, &page.final_url);
+                let fallback_summary = if !page.description.is_empty() {
+                    page.description.clone()
+                } else if !page.main_text.is_empty() {
+                    truncate_chars(&page.main_text, 200)
+                } else {
+                    format!("来自 {} 的网页收藏（离线模式，可稍后点击重新识别）", page.domain)
+                };
+                (
+                    page.raw_title.clone(),
+                    fb_type.to_string(),
+                    fb_cat.to_string(),
+                    fallback_summary,
+                    page.headings.iter().take(4).cloned().collect(),
+                    vec![page.domain.clone()],
+                    "zh".to_string(),
+                    false,
+                    String::new(),
+                    Some(e.to_string()),
+                )
+            }
+        }
+    } else {
+        let (fb_type, fb_cat) = infer_fallback_type(&page.domain, &page.final_url);
+        let quick_summary = if !page.description.is_empty() {
+            page.description.clone()
+        } else if !page.main_text.is_empty() {
+            truncate_chars(&page.main_text, 200)
+        } else {
+            format!("来自 {} 的快速收藏", page.domain)
+        };
+        (
+            page.raw_title.clone(),
+            fb_type.to_string(),
+            fb_cat.to_string(),
+            quick_summary,
+            page.headings.iter().take(4).cloned().collect(),
+            vec![page.domain.clone()],
+            "zh".to_string(),
+            false,
+            String::new(),
+            None,
+        )
+    };
+
+    let now = Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
+    let existing_idx = items
+        .iter()
+        .position(|i| i.url == page.url || i.final_url == page.final_url);
+
+    let id = existing_idx
+        .map(|idx| items[idx].id.clone())
+        .unwrap_or_else(|| format!("web_{}", Local::now().timestamp_millis()));
+    let saved_at = existing_idx
+        .map(|idx| items[idx].saved_at.clone())
+        .unwrap_or_else(|| now.clone());
+
+    let mut item = SavedWebsite {
+        id,
+        url: page.url,
+        final_url: page.final_url,
+        domain: page.domain,
+        title,
+        raw_title: page.raw_title,
+        site_name: page.site_name,
+        site_type,
+        category,
+        summary,
+        key_points,
+        tags,
+        user_note: effective_note,
+        language,
+        reading_minutes: page.reading_minutes,
+        word_count: page.word_count,
+        content_excerpt: truncate_chars(&page.main_text, 3500),
+        headings: page.headings,
+        favicon_url: page.favicon_url,
+        cover_image: page.cover_image,
+        ai_analyzed,
+        ai_model,
+        ai_error,
+        markdown_path: None,
+        saved_at,
+        updated_at: now,
+    };
+
+    item.markdown_path = export_website_to_obsidian(cfg, &item);
+
+    if let Some(idx) = existing_idx {
+        items[idx] = item.clone();
+    } else {
+        items.insert(0, item.clone());
+    }
+
+    save_websites(&items)?;
+    let cfg_bg = cfg.clone();
+    let items_bg = items;
+    tokio::task::spawn_blocking(move || {
+        sync_web_vault_index(&cfg_bg, &items_bg);
+    });
+    Ok(item)
 }
 
 #[cfg(test)]

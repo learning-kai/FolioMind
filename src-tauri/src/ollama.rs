@@ -2,21 +2,13 @@ use crate::extractor::{truncate_chars, ExtractedItem};
 use crate::models::{AppConfig, OllamaPlanResponse, OllamaStatus};
 use anyhow::{Context, Result};
 use chrono::Local;
-use reqwest::Client;
 use serde_json::{json, Value};
 use std::time::Duration;
 
-fn build_client(timeout_secs: u64) -> Client {
-    Client::builder()
-        .timeout(Duration::from_secs(timeout_secs))
-        .build()
-        .unwrap_or_else(|_| Client::new())
-}
-
 pub async fn check_status(ollama_url: &str) -> OllamaStatus {
     let url = format!("{}/api/tags", ollama_url.trim_end_matches('/'));
-    let client = build_client(5);
-    match client.get(&url).send().await {
+    let client = crate::config::shared_http_client();
+    match client.get(&url).timeout(Duration::from_secs(5)).send().await {
         Ok(resp) if resp.status().is_success() => match resp.json::<Value>().await {
             Ok(v) => {
                 let models = v
@@ -83,9 +75,10 @@ async fn chat_request(
         payload["format"] = json!("json");
     }
 
-    let client = build_client(timeout_secs);
+    let client = crate::config::shared_http_client();
     let resp = client
         .post(&url)
+        .timeout(Duration::from_secs(timeout_secs))
         .json(&payload)
         .send()
         .await

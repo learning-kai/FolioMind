@@ -18,3 +18,7 @@ rules.local.md
 .env*
 .DS_Store
 Thumbs.db
+
+# FolioMind auto-generated Folder DNA sidecars (never commit into code repos)
+00_目录DNA与文件简述.md
+00_全局文件DNA与内容简述索引.md

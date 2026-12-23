@@ -3,9 +3,11 @@ import {
   Copy,
   Cpu,
   Database,
+  ExternalLink,
   FileText,
   FolderOpen,
   FolderTree,
+  Globe,
   Loader2,
   Search,
   Sparkles,
@@ -50,8 +52,10 @@ export const FileSearchPanel: React.FC<FileSearchPanelProps> = ({
   const [query, setQuery] = useState("");
   const [scope, setScope] = useState<SearchScope>("all");
   const [deepScan, setDeepScan] = useState(true);
+  const [includeWebsites, setIncludeWebsites] = useState(true);
   const [onlyUnindexed, setOnlyUnindexed] = useState(false);
   const [searching, setSearching] = useState(false);
+  const [aiSearching, setAiSearching] = useState(false);
   const [result, setResult] = useState<FileSearchResponse | null>(null);
   const [inspectingPath, setInspectingPath] = useState<string | null>(null);
   const [indexing, setIndexing] = useState(false);
@@ -62,6 +66,7 @@ export const FileSearchPanel: React.FC<FileSearchPanelProps> = ({
   const [dnaLoading, setDnaLoading] = useState(false);
 
   const searchInputRef = useRef<HTMLInputElement>(null);
+  const reqSeqRef = useRef(0);
 
   const resolveRootDir = (): string | null => {
     if (scope === "sync") return config.sync_root;
@@ -69,7 +74,11 @@ export const FileSearchPanel: React.FC<FileSearchPanelProps> = ({
     return null;
   };
 
-  const runSearch = async (qOverride?: string, scopeOverride?: SearchScope) => {
+  const runSearch = async (
+    qOverride?: string,
+    scopeOverride?: SearchScope,
+    aiSemantic = false
+  ) => {
     const q = qOverride !== undefined ? qOverride : query;
     const sc = scopeOverride !== undefined ? scopeOverride : scope;
     const rootDir =
@@ -78,19 +87,41 @@ export const FileSearchPanel: React.FC<FileSearchPanelProps> = ({
         : sc === "projects"
         ? config.projects_root
         : null;
-    setSearching(true);
+    if (aiSemantic) {
+      if (!q.trim()) {
+        onNotify("请先输入自然语言问句或关键词，再启动 AI 语义搜索", "warn");
+        return;
+      }
+      setAiSearching(true);
+    } else {
+      setSearching(true);
+    }
+    const seq = ++reqSeqRef.current;
     try {
       const res = await api.smartFindFiles(q, {
         rootDir,
         deepContentScan: deepScan,
         autoBriefUnindexed: false,
+        useAiSemantic: aiSemantic,
+        includeWebsites: aiSemantic ? includeWebsites : false,
         limit: 40,
       });
+      if (seq !== reqSeqRef.current) return;
       setResult(res);
+      if (aiSemantic && res.ai_note) {
+        onNotify(res.ai_note, "warn");
+      }
     } catch (e) {
-      onNotify(`智能搜索失败：${String(e)}`, "error");
+      if (seq !== reqSeqRef.current) return;
+      onNotify(`${aiSemantic ? "AI 语义搜索" : "智能搜索"}失败：${String(e)}`, "error");
     } finally {
-      setSearching(false);
+      if (seq === reqSeqRef.current) {
+        if (aiSemantic) {
+          setAiSearching(false);
+        } else {
+          setSearching(false);
+        }
+      }
     }
   };
 
@@ -99,11 +130,11 @@ export const FileSearchPanel: React.FC<FileSearchPanelProps> = ({
     searchInputRef.current?.focus();
   }, []);
 
-  // Debounced live search when query or scope changes
+  // Debounced live fast search when query or scope changes (tuned for 30s RAM snapshot speed)
   useEffect(() => {
     const timer = setTimeout(() => {
-      runSearch(query, scope);
-    }, 260);
+      runSearch(query, scope, false);
+    }, 110);
     return () => clearTimeout(timer);
   }, [query, scope, deepScan]);
 
@@ -218,13 +249,13 @@ export const FileSearchPanel: React.FC<FileSearchPanelProps> = ({
         <form
           onSubmit={(e) => {
             e.preventDefault();
-            runSearch();
+            runSearch(query, scope, query.trim().length > 0);
           }}
           className="web-capture-form"
         >
           <div className="web-capture-row">
             <div className="web-search-box" style={{ flex: 1 }}>
-              {searching ? (
+              {searching || aiSearching ? (
                 <Loader2 size={15} color="var(--seal-red)" className="spin-icon" />
               ) : (
                 <Search size={15} color="var(--seal-red)" />
@@ -232,7 +263,7 @@ export const FileSearchPanel: React.FC<FileSearchPanelProps> = ({
               <input
                 ref={searchInputRef}
                 className="web-search-input"
-                placeholder="边输边搜：输入内容主题、关键词、实体或文件名（支持多词空格分隔，如：信号与系统 实验报告）..."
+                placeholder="边输边极速搜，按回车或点「AI 语义搜」用自然语言找文件与网页（如：上次整理的考研复试简历模板在哪）..."
                 value={query}
                 onChange={(e) => setQuery(e.target.value)}
               />
@@ -247,9 +278,24 @@ export const FileSearchPanel: React.FC<FileSearchPanelProps> = ({
                 </button>
               )}
             </div>
-            <button type="submit" className="btn btn-primary" disabled={searching}>
+            <button
+              type="submit"
+              className="btn btn-primary"
+              disabled={aiSearching || !query.trim()}
+              title="调用本地 Ollama 进行意图拆解、同义词扩展、语义重排与文件+网页联合问答"
+            >
+              {aiSearching ? <Loader2 size={14} className="spin-icon" /> : <Sparkles size={14} />}
+              <span>{aiSearching ? "AI 语义检索中..." : "AI 语义搜"}</span>
+            </button>
+            <button
+              type="button"
+              className="btn"
+              disabled={searching}
+              onClick={() => runSearch(query, scope, false)}
+              title="极速多信号关键词检索（不调用大模型，毫秒级）"
+            >
               <Search size={14} />
-              <span>检索</span>
+              <span>极速搜</span>
             </button>
           </div>
 
@@ -303,34 +349,59 @@ export const FileSearchPanel: React.FC<FileSearchPanelProps> = ({
               </button>
             </div>
 
-            <label
-              style={{
-                display: "inline-flex",
-                alignItems: "center",
-                gap: 6,
-                fontSize: 12.5,
-                color: "var(--ink-secondary)",
-                cursor: "pointer",
-              }}
-            >
-              <input
-                type="checkbox"
-                checked={deepScan}
-                onChange={(e) => setDeepScan(e.target.checked)}
-              />
-              <span>深度正文扫描（穿透未建档 PDF/Word/Markdown 正文）</span>
-            </label>
+            <div style={{ display: "flex", alignItems: "center", gap: 14, flexWrap: "wrap" }}>
+              <label
+                style={{
+                  display: "inline-flex",
+                  alignItems: "center",
+                  gap: 6,
+                  fontSize: 12.5,
+                  color: "var(--ink-secondary)",
+                  cursor: "pointer",
+                }}
+              >
+                <input
+                  type="checkbox"
+                  checked={includeWebsites}
+                  onChange={(e) => setIncludeWebsites(e.target.checked)}
+                />
+                <span>AI 搜同步检索网页智库</span>
+              </label>
+
+              <label
+                style={{
+                  display: "inline-flex",
+                  alignItems: "center",
+                  gap: 6,
+                  fontSize: 12.5,
+                  color: "var(--ink-secondary)",
+                  cursor: "pointer",
+                }}
+              >
+                <input
+                  type="checkbox"
+                  checked={deepScan}
+                  onChange={(e) => setDeepScan(e.target.checked)}
+                />
+                <span>深度正文扫描</span>
+              </label>
+            </div>
           </div>
         </form>
 
-        {indexing && (
+        {(indexing || aiSearching) && (
           <div className="web-stage-banner">
             <Sparkles size={14} color="var(--seal-red)" />
-            <span>{liveStage || "正在增量提取文档正文并生成目录 DNA 与内容简述..."}</span>
+            <span>
+              {liveStage ||
+                (aiSearching
+                  ? "正在调用本地 Ollama 理解搜索意图、扩展语义词并重排候选..."
+                  : "正在增量提取文档正文并生成目录 DNA 与内容简述...")}
+            </span>
           </div>
         )}
 
-        {lastIndexRes && !indexing && (
+        {lastIndexRes && !indexing && !aiSearching && (
           <div
             className="web-stage-banner"
             style={{ background: "var(--sage-soft)", color: "var(--sage)" }}
@@ -346,6 +417,63 @@ export const FileSearchPanel: React.FC<FileSearchPanelProps> = ({
           </div>
         )}
       </section>
+
+      {/* AI Semantic Answer & Query Expansion Card */}
+      {result && (result.ai_used || result.ai_note) && (
+        <section className="card ai-search-card" style={{ marginBottom: 16 }}>
+          <div className="ai-search-header">
+            <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+              <Sparkles size={15} color="var(--seal-red)" />
+              <span style={{ fontWeight: 600, fontSize: 13.5 }}>
+                {result.ai_used ? "本地 AI 语义检索结论" : "AI 检索降级提示"}
+              </span>
+              {result.ai_model && (
+                <span className="pill pill-ai font-mono">{result.ai_model}</span>
+              )}
+            </div>
+            <span className="font-mono" style={{ fontSize: 11.5, color: "var(--ink-muted)" }}>
+              {result.elapsed_ms}ms
+            </span>
+          </div>
+
+          {result.ai_note && (
+            <div style={{ fontSize: 12.5, color: "var(--brass)", marginTop: 6 }}>
+              {result.ai_note}
+            </div>
+          )}
+
+          {result.ai_answer && (
+            <p className="ai-search-answer">{result.ai_answer}</p>
+          )}
+
+          {result.ai_intent && (
+            <div className="ai-search-intent">
+              <span style={{ color: "var(--ink-muted)" }}>意图理解：</span>
+              <span>{result.ai_intent}</span>
+            </div>
+          )}
+
+          {result.expanded_terms && result.expanded_terms.length > 0 && (
+            <div className="ai-expanded-row">
+              <span style={{ fontSize: 11.5, color: "var(--ink-muted)" }}>语义扩展词：</span>
+              {result.expanded_terms.map((term) => (
+                <button
+                  key={term}
+                  type="button"
+                  className="ai-expanded-chip"
+                  onClick={() => {
+                    setQuery(term);
+                    runSearch(term, scope, false);
+                  }}
+                  title="点击用此扩展词快速筛选"
+                >
+                  {term}
+                </button>
+              ))}
+            </div>
+          )}
+        </section>
+      )}
 
       {/* Summary Metrics Strip */}
       {result && (
@@ -363,15 +491,80 @@ export const FileSearchPanel: React.FC<FileSearchPanelProps> = ({
         >
           <span className="font-mono">
             {result.query
-              ? `命中 ${displayedHits.length} 份文件（扫描 ${result.total_scanned} 文件 · 知识库已建档 ${result.indexed_count} 份 · 耗时 ${result.elapsed_ms}ms）`
+              ? `命中 ${displayedHits.length} 份文件${
+                  result.web_hits && result.web_hits.length > 0
+                    ? ` · ${result.web_hits.length} 条网页`
+                    : ""
+                }（扫描 ${result.total_scanned} 文件 · 知识库已建档 ${result.indexed_count} 份 · 耗时 ${result.elapsed_ms}ms）`
               : `已建档知识库共 ${result.indexed_count} 份文件，当前展示最近 ${displayedHits.length} 份`}
           </span>
           <span style={{ fontSize: 12, color: "var(--ink-muted)" }}>
-            MCP 已同步开放 <span className="font-mono">foliomind_smart_find</span> /{" "}
-            <span className="font-mono">foliomind_inspect_file</span> /{" "}
-            <span className="font-mono">foliomind_get_folder_dna</span>
+            MCP <span className="font-mono">foliomind_smart_find</span> 已默认支持本地 AI 语义搜索
           </span>
         </div>
+      )}
+
+      {/* Matched Saved Websites (when AI Search enabled web vault union) */}
+      {result?.web_hits && result.web_hits.length > 0 && (
+        <section style={{ marginBottom: 16 }}>
+          <div className="form-label" style={{ marginBottom: 8, display: "flex", alignItems: "center", gap: 6 }}>
+            <Globe size={13} color="var(--sage)" />
+            <span>网页智库联合命中（{result.web_hits.length} 条）</span>
+          </div>
+          <div className="web-hit-grid">
+            {result.web_hits.map((w) => (
+              <article key={w.id} className="card web-hit-mini-card">
+                <div style={{ display: "flex", alignItems: "flex-start", justifyContent: "space-between", gap: 10 }}>
+                  <div style={{ minWidth: 0, flex: 1 }}>
+                    <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+                      <strong style={{ fontSize: 13.5 }}>{w.title}</strong>
+                      <span className="pill pill-type">{w.category}</span>
+                      {w.matched_in.slice(0, 2).map((m) => (
+                        <span key={m} className="pill pill-seal">
+                          {m}
+                        </span>
+                      ))}
+                    </div>
+                    <div className="font-mono" style={{ fontSize: 11.5, color: "var(--ink-muted)", marginTop: 2 }}>
+                      {w.domain}
+                    </div>
+                  </div>
+                  <div style={{ display: "flex", gap: 6, flexShrink: 0 }}>
+                    <button
+                      className="btn btn-sm"
+                      onClick={() => api.openPath(w.url)}
+                      title="在浏览器中打开原网页"
+                    >
+                      <ExternalLink size={12} />
+                      <span>访问</span>
+                    </button>
+                    {w.markdown_path && (
+                      <button
+                        className="btn btn-sm"
+                        onClick={() => api.openPath(w.markdown_path!)}
+                        title="打开同步生成的 Obsidian 笔记"
+                      >
+                        <FileText size={12} />
+                        <span>笔记</span>
+                      </button>
+                    )}
+                  </div>
+                </div>
+                {w.ai_reason && (
+                  <div className="ai-reason-line">
+                    <Sparkles size={11} />
+                    <span>{w.ai_reason}</span>
+                  </div>
+                )}
+                {w.summary && (
+                  <p style={{ margin: "6px 0 0", fontSize: 12.5, color: "var(--ink-secondary)", lineHeight: 1.55 }}>
+                    {w.summary}
+                  </p>
+                )}
+              </article>
+            ))}
+          </div>
+        </section>
       )}
 
       {/* Results List */}
@@ -471,6 +664,13 @@ export const FileSearchPanel: React.FC<FileSearchPanelProps> = ({
                     </button>
                   </div>
                 </div>
+
+                {hit.ai_reason && (
+                  <div className="ai-reason-line">
+                    <Sparkles size={11} />
+                    <span>AI 命中理由：{hit.ai_reason}</span>
+                  </div>
+                )}
 
                 {hit.brief ? (
                   <p className="web-item-summary">{hit.brief}</p>

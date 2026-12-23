@@ -1,0 +1,149 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>FolioMind 智匣 · 网页智库助手</title>
+  <link rel="stylesheet" href="popup.css" />
+</head>
+<body>
+  <div class="app">
+    <!-- Header & Connection Pill -->
+    <header class="topbar">
+      <div class="brand">
+        <img src="icons/icon32.png" alt="FolioMind" class="brand-logo" />
+        <div>
+          <div class="brand-name">FolioMind 智匣</div>
+          <div class="brand-sub">网页智库助手</div>
+        </div>
+      </div>
+      <button id="statusPill" class="status-pill checking" title="点击重新检测连接">
+        <span class="status-dot"></span>
+        <span id="statusText">连接中...</span>
+      </button>
+    </header>
+
+    <!-- Offline Help Banner (shown only when desktop app is not running) -->
+    <section id="offlineBanner" class="offline-banner hidden">
+      <div class="offline-title">请先打开 FolioMind 桌面软件</div>
+      <p class="offline-desc">
+        插件通过本机加密环回端口直连你电脑里的 FolioMind（零配置、不上传云端）。打开软件后点击右侧重试即可。
+      </p>
+      <button id="retryBtn" class="btn-outline-sm">重新连接智匣</button>
+    </section>
+
+    <!-- Navigation Tabs -->
+    <nav class="tabs">
+      <button class="tab active" data-tab="clip">收藏本页</button>
+      <button class="tab" data-tab="search">查网页智库</button>
+      <button class="tab" data-tab="batch">收拢标签页</button>
+    </nav>
+
+    <!-- TAB 1: Clip Current Page -->
+    <main id="panel-clip" class="panel">
+      <div id="unsupportedPage" class="notice-card hidden">
+        当前是浏览器内部页面，请切换到任意普通网页（http/https）后再点击收藏。
+      </div>
+
+      <div id="clipFormWrap">
+        <!-- Page Preview Card -->
+        <div class="page-card">
+          <div class="page-meta-row">
+            <img id="pageFavicon" class="favicon" src="icons/icon32.png" alt="" />
+            <span id="pageDomain" class="domain-text">正在读取网页...</span>
+            <span id="wordCountBadge" class="chip chip-muted">读取中</span>
+          </div>
+          <input
+            id="pageTitleInput"
+            type="text"
+            class="title-input"
+            placeholder="网页标题"
+          />
+          <div id="duplicateBanner" class="dup-banner hidden">
+            ✓ 该网页已在智库中（<span id="dupDate"></span>），点击下方按钮可更新最新内容
+          </div>
+          <div id="selectionBanner" class="sel-banner hidden">
+            ✨ 已捕捉你选中的重点片段（<span id="selCount">0</span> 字），将一并存入笔记
+          </div>
+        </div>
+
+        <!-- Optional Note -->
+        <div class="field">
+          <label class="field-label" for="noteInput">收藏理由 / 个人备注（选填）</label>
+          <textarea
+            id="noteInput"
+            rows="2"
+            class="note-input"
+            placeholder="例如：写论文要参考的资料 / 很实用的工具站 / 以后复现..."
+          ></textarea>
+        </div>
+
+        <!-- AI Toggle -->
+        <label class="toggle-row">
+          <input id="useAiToggle" type="checkbox" checked />
+          <span class="toggle-box"></span>
+          <span class="toggle-text">
+            <strong>本地 AI 智能提炼</strong>
+            <small>自动生成摘要、核心要点、分类与标签，并同步 Obsidian</small>
+          </span>
+        </label>
+
+        <!-- Primary CTA -->
+        <button id="clipBtn" class="btn-primary">
+          <span id="clipBtnText">一键收藏到网页智库</span>
+        </button>
+
+        <div class="shortcut-hint">
+          小白小技巧：任意网页按 <kbd>Alt</kbd>+<kbd>Shift</kbd>+<kbd>S</kbd> 或右键菜单都能直接秒存
+        </div>
+
+        <!-- Result Card after clipping -->
+        <div id="resultCard" class="result-card hidden">
+          <div class="result-head">
+            <span class="result-ok">✓ 已成功存入网页智库</span>
+            <span id="resultCat" class="chip chip-seal">分类</span>
+          </div>
+          <p id="resultSummary" class="result-summary"></p>
+          <div id="resultTags" class="tag-row"></div>
+          <div class="result-actions">
+            <button id="openAppBtn" class="btn-outline-sm">在 FolioMind 桌面端查看</button>
+          </div>
+        </div>
+      </div>
+    </main>
+
+    <!-- TAB 2: Search Web Vault -->
+    <main id="panel-search" class="panel hidden">
+      <div class="search-bar">
+        <input
+          id="vaultSearchInput"
+          type="text"
+          class="search-input"
+          placeholder="搜索已收藏的标题、摘要、标签或备注..."
+        />
+      </div>
+      <div id="vaultList" class="vault-list">
+        <div class="empty-tip">正在加载网页智库...</div>
+      </div>
+    </main>
+
+    <!-- TAB 3: Batch Collect Open Tabs -->
+    <main id="panel-batch" class="panel hidden">
+      <div class="batch-head">
+        <span>一键把当前窗口打开的网页收拢进智库，告别标签页爆炸</span>
+        <label class="select-all-wrap">
+          <input id="batchSelectAll" type="checkbox" checked />
+          <span>全选</span>
+        </label>
+      </div>
+      <div id="batchTabList" class="batch-list"></div>
+      <button id="batchSaveBtn" class="btn-primary">
+        一键收藏所选标签页
+      </button>
+      <div id="batchProgress" class="batch-progress hidden"></div>
+    </main>
+  </div>
+
+  <script src="popup.js"></script>
+</body>
+</html>

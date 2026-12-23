@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from "react";
+import React, { Suspense, lazy, useCallback, useEffect, useState } from "react";
 import { RotateCcw, Upload, X } from "lucide-react";
 import type {
   AppConfig,
@@ -13,13 +13,28 @@ import { api } from "./lib/api";
 import { Sidebar } from "./components/Sidebar";
 import { CommandDesk } from "./components/CommandDesk";
 import { CommandPalette } from "./components/CommandPalette";
-import { FileSearchPanel } from "./components/FileSearchPanel";
-import { WebVaultPanel } from "./components/WebVaultPanel";
-import { RulesEditor } from "./components/RulesEditor";
-import { ActivityLedger } from "./components/ActivityLedger";
-import { AtlasPanel } from "./components/AtlasPanel";
-import { McpPanel } from "./components/McpPanel";
-import { SettingsPanel } from "./components/SettingsPanel";
+
+const FileSearchPanel = lazy(() =>
+  import("./components/FileSearchPanel").then((m) => ({ default: m.FileSearchPanel }))
+);
+const WebVaultPanel = lazy(() =>
+  import("./components/WebVaultPanel").then((m) => ({ default: m.WebVaultPanel }))
+);
+const RulesEditor = lazy(() =>
+  import("./components/RulesEditor").then((m) => ({ default: m.RulesEditor }))
+);
+const ActivityLedger = lazy(() =>
+  import("./components/ActivityLedger").then((m) => ({ default: m.ActivityLedger }))
+);
+const AtlasPanel = lazy(() =>
+  import("./components/AtlasPanel").then((m) => ({ default: m.AtlasPanel }))
+);
+const McpPanel = lazy(() =>
+  import("./components/McpPanel").then((m) => ({ default: m.McpPanel }))
+);
+const SettingsPanel = lazy(() =>
+  import("./components/SettingsPanel").then((m) => ({ default: m.SettingsPanel }))
+);
 
 type ToastTone = "info" | "success" | "warn" | "error";
 
@@ -109,8 +124,22 @@ export default function App() {
 
   useEffect(() => {
     refreshAll();
-    const timer = setInterval(refreshRuntimeOnly, 3500);
-    return () => clearInterval(timer);
+    const timer = setInterval(() => {
+      // Pause background IPC polling while minimized to tray or hidden
+      if (document.visibilityState === "visible") {
+        refreshRuntimeOnly();
+      }
+    }, 3500);
+    const onVisibility = () => {
+      if (document.visibilityState === "visible") {
+        refreshRuntimeOnly();
+      }
+    };
+    document.addEventListener("visibilitychange", onVisibility);
+    return () => {
+      clearInterval(timer);
+      document.removeEventListener("visibilitychange", onVisibility);
+    };
   }, [refreshAll, refreshRuntimeOnly]);
 
   // Global Keyboard Shortcuts: Ctrl+K (Palette) & Ctrl+1..8 (Tabs)
@@ -140,6 +169,7 @@ export default function App() {
     let unlistenDrop: (() => void) | undefined;
     let unlistenUpdateAvail: (() => void) | undefined;
     let unlistenUpdateProg: (() => void) | undefined;
+    let unlistenNav: (() => void) | undefined;
 
     api
       .onLiveEvent((ev) => {
@@ -186,6 +216,16 @@ export default function App() {
       });
 
     api
+      .onNavigate((tab) => {
+        if (TAB_SHORTCUTS.includes(tab as NavTab)) {
+          setActiveTab(tab as NavTab);
+        }
+      })
+      .then((fn) => {
+        unlistenNav = fn;
+      });
+
+    api
       .onFileDrop(
         () => setIsDragging(true),
         () => setIsDragging(false),
@@ -211,6 +251,7 @@ export default function App() {
       unlistenDrop?.();
       unlistenUpdateAvail?.();
       unlistenUpdateProg?.();
+      unlistenNav?.();
     };
   }, [notify, refreshAll]);
 
@@ -335,48 +376,50 @@ export default function App() {
 
       <main className="main-viewport">
         <div key={activeTab} className="view-fade">
-          {activeTab === "desk" && (
-            <CommandDesk
-              config={config}
-              stats={stats}
-              runtime={runtime}
-              history={history}
-              isDragging={isDragging}
-              onRefresh={refreshAll}
-              onUpdateConfig={handleSaveConfig}
-              onOpenUndoModal={openUndoModal}
-              onOpenPalette={() => setPaletteOpen(true)}
-              onSelectTab={setActiveTab}
-              onNotify={notify}
-            />
-          )}
-          {activeTab === "search" && (
-            <FileSearchPanel config={config} liveStage={liveStage} onNotify={notify} />
-          )}
-          {activeTab === "web" && (
-            <WebVaultPanel liveStage={liveStage} onNotify={notify} />
-          )}
-          {activeTab === "rules" && <RulesEditor onNotify={notify} />}
-          {activeTab === "ledger" && (
-            <ActivityLedger history={history} onOpenUndoModal={openUndoModal} />
-          )}
-          {activeTab === "atlas" && (
-            <AtlasPanel config={config} stats={stats} onNotify={notify} />
-          )}
-          {activeTab === "mcp" && <McpPanel config={config} onNotify={notify} />}
-          {activeTab === "settings" && (
-            <SettingsPanel
-              config={config}
-              runtime={runtime}
-              appVersion={appVersion}
-              updateInfo={updateInfo}
-              updateProgress={updateProgress}
-              onUpdateInfoChange={setUpdateInfo}
-              onSaveConfig={handleSaveConfig}
-              onRefreshRuntime={refreshRuntimeOnly}
-              onNotify={notify}
-            />
-          )}
+          <Suspense fallback={<div className="card empty-state">正在加载工作区...</div>}>
+            {activeTab === "desk" && (
+              <CommandDesk
+                config={config}
+                stats={stats}
+                runtime={runtime}
+                history={history}
+                isDragging={isDragging}
+                onRefresh={refreshAll}
+                onUpdateConfig={handleSaveConfig}
+                onOpenUndoModal={openUndoModal}
+                onOpenPalette={() => setPaletteOpen(true)}
+                onSelectTab={setActiveTab}
+                onNotify={notify}
+              />
+            )}
+            {activeTab === "search" && (
+              <FileSearchPanel config={config} liveStage={liveStage} onNotify={notify} />
+            )}
+            {activeTab === "web" && (
+              <WebVaultPanel liveStage={liveStage} onNotify={notify} />
+            )}
+            {activeTab === "rules" && <RulesEditor onNotify={notify} />}
+            {activeTab === "ledger" && (
+              <ActivityLedger history={history} onOpenUndoModal={openUndoModal} />
+            )}
+            {activeTab === "atlas" && (
+              <AtlasPanel config={config} stats={stats} onNotify={notify} />
+            )}
+            {activeTab === "mcp" && <McpPanel config={config} onNotify={notify} />}
+            {activeTab === "settings" && (
+              <SettingsPanel
+                config={config}
+                runtime={runtime}
+                appVersion={appVersion}
+                updateInfo={updateInfo}
+                updateProgress={updateProgress}
+                onUpdateInfoChange={setUpdateInfo}
+                onSaveConfig={handleSaveConfig}
+                onRefreshRuntime={refreshRuntimeOnly}
+                onNotify={notify}
+              />
+            )}
+          </Suspense>
         </div>
       </main>
 

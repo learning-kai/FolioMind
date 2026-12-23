@@ -1,4 +1,5 @@
 pub mod atlas;
+pub mod browser_bridge;
 pub mod config;
 pub mod dedup;
 pub mod dna;
@@ -420,21 +421,38 @@ async fn delete_website_cmd(
 
 #[tauri::command]
 async fn smart_find_files_cmd(
+    app: AppHandle,
     query: String,
     root_dir: Option<String>,
     deep_content_scan: Option<bool>,
     auto_brief_unindexed: Option<bool>,
+    use_ai_semantic: Option<bool>,
+    include_websites: Option<bool>,
     limit: Option<usize>,
     state: State<'_, Arc<SharedState>>,
 ) -> Result<FileSearchResponse, String> {
     let cfg = state.config.read().await.clone();
-    file_intel::smart_find_files(
+    let app_clone = app.clone();
+    let ai_mode = use_ai_semantic.unwrap_or(false);
+    file_intel::smart_find_files_ex(
         &cfg,
         &query,
         root_dir.as_deref(),
         deep_content_scan.unwrap_or(true),
         auto_brief_unindexed.unwrap_or(false),
+        ai_mode,
+        include_websites.unwrap_or(ai_mode),
         limit.unwrap_or(30),
+        move |stage| {
+            let _ = app_clone.emit(
+                "foliomind://event",
+                models::LiveEventPayload {
+                    kind: "stage".to_string(),
+                    message: stage.to_string(),
+                    timestamp: chrono::Local::now().format("%H:%M:%S").to_string(),
+                },
+            );
+        },
     )
     .await
     .map_err(|e| e.to_string())
@@ -522,6 +540,54 @@ async fn index_vault_briefs_cmd(
         },
     );
     Ok(res)
+}
+
+fn resolve_browser_extension_dir() -> Option<std::path::PathBuf> {
+    if let Ok(exe) = std::env::current_exe() {
+        let mut cur = exe.parent().map(|p| p.to_path_buf());
+        for _ in 0..5 {
+            if let Some(dir) = cur {
+                let cand = dir.join("browser-extension");
+                if cand.join("manifest.json").exists() {
+                    return Some(cand);
+                }
+                cur = dir.parent().map(|p| p.to_path_buf());
+            } else {
+                break;
+            }
+        }
+    }
+    let compile_cand = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .map(|p| p.join("browser-extension"));
+    if let Some(c) = compile_cand {
+        if c.join("manifest.json").exists() {
+            return Some(c);
+        }
+    }
+    None
+}
+
+#[tauri::command]
+async fn get_browser_extension_info_cmd() -> Result<serde_json::Value, String> {
+    let ext_dir = resolve_browser_extension_dir()
+        .map(|p| p.to_string_lossy().to_string())
+        .unwrap_or_default();
+    Ok(serde_json::json!({
+        "host": browser_bridge::BRIDGE_HOST,
+        "port": browser_bridge::BRIDGE_PORT,
+        "endpoint": format!("http://{}:{}", browser_bridge::BRIDGE_HOST, browser_bridge::BRIDGE_PORT),
+        "extension_dir": ext_dir,
+    }))
+}
+
+#[tauri::command]
+async fn open_browser_extension_folder_cmd() -> Result<String, String> {
+    let dir = resolve_browser_extension_dir()
+        .ok_or_else(|| "未找到 browser-extension 插件目录，请确认文件夹位于 FolioMind 同级目录".to_string())?;
+    let dir_str = dir.to_string_lossy().to_string();
+    win_utils::open_with_default_app(&dir_str).map_err(|e| e.to_string())?;
+    Ok(dir_str)
 }
 
 fn show_main_window(app: &AppHandle) {
@@ -665,6 +731,9 @@ pub fn run(start_minimized: bool) {
             }
             tray_builder.build(app)?;
 
+            // Start the local Edge/Chrome Web Vault extension HTTP bridge (127.0.0.1:41937)
+            browser_bridge::spawn_bridge_server(app.handle().clone(), shared_for_setup.clone());
+
             // Start the unified 5-in-1 Tokio background watcher daemon
             watcher::spawn_background_daemon(app.handle().clone(), shared_for_setup);
             Ok(())
@@ -721,6 +790,8 @@ pub fn run(start_minimized: bool) {
             inspect_file_cmd,
             get_folder_dna_cmd,
             index_vault_briefs_cmd,
+            get_browser_extension_info_cmd,
+            open_browser_extension_folder_cmd,
         ])
         .run(tauri::generate_context!())
         .expect("error while running FolioMind");
