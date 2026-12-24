@@ -27,6 +27,8 @@ import {
 } from "lucide-react";
 import type { AppConfig, SavedWebsite, WebDavSyncStatus } from "../types";
 import { api } from "../lib/api";
+import { fuzzyScoreCjk } from "../lib/fuzzy";
+import { HighlightText } from "./HighlightText";
 
 interface WebVaultPanelProps {
   liveStage: string | null;
@@ -204,21 +206,21 @@ export const WebVaultPanel: React.FC<WebVaultPanelProps> = ({ liveStage, onNotif
   }, [items]);
 
   const filteredItems = useMemo(() => {
-    const tokens = debouncedSearch
-      .trim()
-      .toLowerCase()
-      .split(/\s+/)
-      .filter(Boolean);
-    const matched = items.filter((it) => {
-      if (selectedCategory !== "全部" && it.category !== selectedCategory) return false;
-      if (selectedType !== "全部" && it.site_type !== selectedType) return false;
-      if (tokens.length === 0) return true;
+    const rawQ = debouncedSearch.trim();
+    const tokens = rawQ.toLowerCase().split(/\s+/).filter(Boolean);
+    const scored: Array<{ it: SavedWebsite; score: number }> = [];
+    for (const it of items) {
+      if (selectedCategory !== "全部" && it.category !== selectedCategory) continue;
+      if (selectedType !== "全部" && it.site_type !== selectedType) continue;
+      if (tokens.length === 0) {
+        scored.push({ it, score: 0 });
+        continue;
+      }
       const hay = searchHaystacks.get(it.id) || "";
-      return tokens.every((tk) => hay.includes(tk));
-    });
-    if (tokens.length === 0) return matched;
-    const scoreItem = (it: SavedWebsite) => {
-      let s = 0;
+      const exactAll = tokens.every((tk) => hay.includes(tk));
+      const fuzzy = exactAll ? 1.0 : fuzzyScoreCjk(rawQ, hay);
+      if (!exactAll && fuzzy <= 0) continue;
+      let s = Math.round(fuzzy * 60);
       const titleL = (it.title || "").toLowerCase();
       const posL = (it.site_positioning || "").toLowerCase();
       const domL = (it.domain || "").toLowerCase();
@@ -230,9 +232,11 @@ export const WebVaultPanel: React.FC<WebVaultPanelProps> = ({ liveStage, onNotif
         if (tagL.includes(tk)) s += 25;
         if (domL.includes(tk) || catL.includes(tk)) s += 20;
       }
-      return s;
-    };
-    return [...matched].sort((a, b) => scoreItem(b) - scoreItem(a));
+      if (fuzzyScoreCjk(rawQ, titleL) >= 0.6) s += 45;
+      scored.push({ it, score: s });
+    }
+    if (tokens.length === 0) return scored.map((x) => x.it);
+    return scored.sort((a, b) => b.score - a.score).map((x) => x.it);
   }, [items, searchHaystacks, debouncedSearch, selectedCategory, selectedType]);
 
   const aiAnalyzedCount = useMemo(
@@ -569,52 +573,207 @@ export const WebVaultPanel: React.FC<WebVaultPanelProps> = ({ liveStage, onNotif
               {syncStatus.last_sync_at ? `（上次同步：${syncStatus.last_sync_at}）` : ""}
             </div>
           )}
+
+          {davUrl.trim() && davUser.trim() && davPass.trim() && (
+            <div
+              style={{
+                marginTop: 12,
+                padding: "10px 12px",
+                borderRadius: 8,
+                background: "rgba(184, 59, 40, 0.04)",
+                border: "1px dashed rgba(184, 59, 40, 0.28)",
+                fontSize: 12.5,
+                lineHeight: 1.7,
+              }}
+            >
+              <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, flexWrap: "wrap", marginBottom: 4 }}>
+                <strong style={{ color: "var(--seal-red)" }}>
+                  📱 iPhone 快捷指令一键分享（Safari / 微信 / 知乎 / 小红书通用）
+                </strong>
+                <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+                  <button
+                    type="button"
+                    className="btn btn-sm"
+                    onClick={() => {
+                      const cleanBase = davUrl.trim().replace(/\/+$/, "");
+                      navigator.clipboard?.writeText(`${cleanBase}/inbox_clips/clip-`);
+                      onNotify("已复制 iPhone 上传地址前缀（末尾拼上当前日期时间戳 + .json 即可）");
+                    }}
+                  >
+                    复制收件箱地址前缀
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-sm"
+                    onClick={() => {
+                      const raw = `${davUser.trim()}:${davPass.trim()}`;
+                      const bytes = new TextEncoder().encode(raw);
+                      let bin = "";
+                      bytes.forEach((b) => {
+                        bin += String.fromCharCode(b);
+                      });
+                      const authVal = `Basic ${btoa(bin)}`;
+                      navigator.clipboard?.writeText(authVal);
+                      onNotify("已复制 Authorization 请求头（直接粘贴到 iPhone 快捷指令）");
+                    }}
+                  >
+                    复制 Authorization 头
+                  </button>
+                </div>
+              </div>
+              <div style={{ color: "var(--ink-secondary)" }}>
+                电脑开启后每 90 秒自动拉取 <code>inbox_clips/</code>，收到网址自动走「后台全站 AI 提炼 + 知识文章归档 Obsidian」全流程；收到纯文字笔记自动存入收件箱 Markdown。
+              </div>
+            </div>
+          )}
         </section>
       )}
 
       {extGuideOpen && (
         <section className="card" style={{ marginBottom: 16, borderColor: "var(--seal-red)" }}>
-          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 8 }}>
+          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 10 }}>
             <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
               <Puzzle size={16} color="var(--seal-red)" />
               <strong className="font-serif" style={{ fontSize: 15 }}>
-                Edge / Chrome 网页智库插件（小白 3 步零配置安装）
+                Edge / Chrome 网页智库插件（新手 3 步安装 · 拖拽即用）
               </strong>
             </div>
             <button className="btn btn-ghost btn-sm" onClick={() => setExtGuideOpen(false)}>
               <X size={14} />
             </button>
           </div>
-          <div style={{ fontSize: 13, color: "var(--ink-secondary)", lineHeight: 1.75 }}>
-            <div>1. 点击下方按钮打开 <code>browser-extension</code> 插件文件夹。</div>
-            <div>
-              2. 在 Edge 地址栏打开 <code>edge://extensions</code>（Chrome 打开 <code>chrome://extensions</code>），开启<strong>「开发人员模式」</strong>。
-            </div>
-            <div>
-              3. 点击<strong>「加载解压缩的扩展」</strong>并选中该文件夹即可。本机桥接服务已自动运行于 <code>{extInfo?.endpoint || "127.0.0.1:41937"}</code>，支持一键收藏、右键秒存、快捷键 <code>Alt+Shift+S</code> 与查智库。
-            </div>
-          </div>
-          <div style={{ display: "flex", alignItems: "center", gap: 10, marginTop: 12, flexWrap: "wrap" }}>
-            <button
-              className="btn btn-primary btn-sm"
-              onClick={async () => {
-                try {
-                  const dir = await api.openBrowserExtensionFolder();
-                  onNotify(`已打开插件文件夹：${dir}`);
-                } catch (e) {
-                  onNotify(`打开插件文件夹失败：${String(e)}`);
-                }
+
+          <div
+            style={{
+              display: "grid",
+              gridTemplateColumns: "repeat(auto-fit, minmax(240px, 1fr))",
+              gap: 10,
+              fontSize: 12.5,
+              color: "var(--ink-secondary)",
+              lineHeight: 1.65,
+            }}
+          >
+            <div
+              style={{
+                padding: "10px 12px",
+                borderRadius: 10,
+                background: "var(--bg-subtle, rgba(0,0,0,0.025))",
+                border: "1px solid var(--border-subtle, rgba(0,0,0,0.07))",
               }}
             >
-              <FolderOpen size={13} />
-              <span>打开插件文件夹</span>
-            </button>
-            {extInfo?.extension_dir && (
-              <span className="font-mono" style={{ fontSize: 11.5, color: "var(--ink-muted)" }}>
-                {extInfo.extension_dir}
-              </span>
-            )}
+              <div style={{ fontWeight: 600, color: "var(--ink-primary)", marginBottom: 4 }}>
+                ① 打开浏览器扩展页
+              </div>
+              <div>
+                点下方按钮复制地址，粘贴到浏览器地址栏回车，打开页面右上角的<strong>「开发人员模式」</strong>。
+              </div>
+              <div style={{ display: "flex", gap: 6, marginTop: 8, flexWrap: "wrap" }}>
+                <button
+                  className="btn btn-ghost btn-sm"
+                  style={{ fontSize: 11.5, padding: "3px 8px" }}
+                  onClick={async () => {
+                    try {
+                      await navigator.clipboard.writeText("edge://extensions");
+                      onNotify("已复制 edge://extensions，粘贴到 Edge 地址栏回车即可");
+                    } catch {
+                      onNotify("请手动在 Edge 地址栏输入 edge://extensions");
+                    }
+                  }}
+                >
+                  复制 Edge 扩展页地址
+                </button>
+                <button
+                  className="btn btn-ghost btn-sm"
+                  style={{ fontSize: 11.5, padding: "3px 8px" }}
+                  onClick={async () => {
+                    try {
+                      await navigator.clipboard.writeText("chrome://extensions");
+                      onNotify("已复制 chrome://extensions，粘贴到 Chrome 地址栏回车即可");
+                    } catch {
+                      onNotify("请手动在 Chrome 地址栏输入 chrome://extensions");
+                    }
+                  }}
+                >
+                  复制 Chrome 扩展页地址
+                </button>
+              </div>
+            </div>
+
+            <div
+              style={{
+                padding: "10px 12px",
+                borderRadius: 10,
+                background: "var(--bg-subtle, rgba(0,0,0,0.025))",
+                border: "1px solid var(--border-subtle, rgba(0,0,0,0.07))",
+              }}
+            >
+              <div style={{ fontWeight: 600, color: "var(--ink-primary)", marginBottom: 4 }}>
+                ② 把插件文件夹直接拖进去
+              </div>
+              <div>
+                打开下方文件夹后，<strong>直接把整个 <code>browser-extension</code> 文件夹拖进扩展页空白处</strong>即完成安装（或点「加载解压缩的扩展」粘贴路径）。
+              </div>
+              <div style={{ display: "flex", gap: 6, marginTop: 8, flexWrap: "wrap" }}>
+                <button
+                  className="btn btn-primary btn-sm"
+                  style={{ fontSize: 11.5, padding: "3px 10px" }}
+                  onClick={async () => {
+                    try {
+                      const dir = await api.openBrowserExtensionFolder();
+                      onNotify(`已打开插件文件夹：${dir}`);
+                    } catch (e) {
+                      onNotify(`打开插件文件夹失败：${String(e)}`);
+                    }
+                  }}
+                >
+                  <FolderOpen size={12} />
+                  <span>打开插件文件夹</span>
+                </button>
+                {extInfo?.extension_dir && (
+                  <button
+                    className="btn btn-ghost btn-sm"
+                    style={{ fontSize: 11.5, padding: "3px 8px" }}
+                    onClick={async () => {
+                      try {
+                        await navigator.clipboard.writeText(extInfo.extension_dir);
+                        onNotify("已复制插件文件夹路径，可在「加载解压缩的扩展」里直接粘贴");
+                      } catch {
+                        onNotify(`插件路径：${extInfo.extension_dir}`);
+                      }
+                    }}
+                  >
+                    复制路径
+                  </button>
+                )}
+              </div>
+            </div>
+
+            <div
+              style={{
+                padding: "10px 12px",
+                borderRadius: 10,
+                background: "var(--bg-subtle, rgba(0,0,0,0.025))",
+                border: "1px solid var(--border-subtle, rgba(0,0,0,0.07))",
+              }}
+            >
+              <div style={{ fontWeight: 600, color: "var(--ink-primary)", marginBottom: 4 }}>
+                ③ 固定图标 & 后续一键升级
+              </div>
+              <div>
+                在浏览器右上角拼图图标里把<strong>「智匣」固定到工具栏</strong>，按 <code>Alt+Shift+S</code> 随时秒存。
+                以后若提示插件有新版，<strong>不用卸载重装</strong>，在扩展页点一下智匣卡片上的<strong>「重新加载」</strong>即可完成升级。
+              </div>
+            </div>
           </div>
+
+          {extInfo?.extension_dir && (
+            <div
+              className="font-mono"
+              style={{ fontSize: 11, color: "var(--ink-muted)", marginTop: 8, wordBreak: "break-all" }}
+            >
+              插件目录：{extInfo.extension_dir} · 本地桥接：{extInfo?.endpoint || "127.0.0.1:41937"}
+            </div>
+          )}
         </section>
       )}
 
@@ -791,7 +950,7 @@ export const WebVaultPanel: React.FC<WebVaultPanelProps> = ({ liveStage, onNotif
                     </div>
                     <div style={{ minWidth: 0, flex: 1 }}>
                       <div className="web-item-title-row">
-                        <h3 className="web-item-title">{item.title}</h3>
+                        <h3 className="web-item-title"><HighlightText text={item.title} query={debouncedSearch} /></h3>
                         <span className="pill pill-type">{item.site_type}</span>
                         <span className="pill pill-cat">{item.category}</span>
                         {item.ai_analyzed ? (
@@ -951,7 +1110,7 @@ export const WebVaultPanel: React.FC<WebVaultPanelProps> = ({ liveStage, onNotif
                           color: "var(--ink-primary)",
                         }}
                       >
-                        {item.site_positioning}
+                        <HighlightText text={item.site_positioning} query={debouncedSearch} />
                       </div>
                     )}
 
@@ -1013,13 +1172,13 @@ export const WebVaultPanel: React.FC<WebVaultPanelProps> = ({ liveStage, onNotif
                 )}
 
                 {/* AI Summary */}
-                <p className="web-item-summary">{item.summary}</p>
+                <p className="web-item-summary"><HighlightText text={item.summary} query={debouncedSearch} /></p>
 
                 {/* Key Points */}
                 {item.key_points.length > 0 && (
                   <ul className="web-keypoints">
                     {item.key_points.map((pt, idx) => (
-                      <li key={idx}>{pt}</li>
+                      <li key={idx}><HighlightText text={pt} query={debouncedSearch} /></li>
                     ))}
                   </ul>
                 )}
@@ -1028,7 +1187,7 @@ export const WebVaultPanel: React.FC<WebVaultPanelProps> = ({ liveStage, onNotif
                 {!isEditing && item.user_note && (
                   <div className="web-user-note">
                     <BookOpen size={13} color="var(--brass)" style={{ flexShrink: 0, marginTop: 2 }} />
-                    <span>{item.user_note}</span>
+                    <span><HighlightText text={item.user_note} query={debouncedSearch} /></span>
                   </div>
                 )}
 

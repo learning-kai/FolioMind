@@ -19,6 +19,8 @@ import {
 } from "lucide-react";
 import type { FileSearchHit, NavTab, SavedWebsite, WebSearchHit } from "../types";
 import { api } from "../lib/api";
+import { fuzzyScoreCjk } from "../lib/fuzzy";
+import { HighlightText } from "./HighlightText";
 
 interface CommandPaletteProps {
   open: boolean;
@@ -36,7 +38,7 @@ interface CommandPaletteProps {
 
 interface PaletteItem {
   id: string;
-  group: "智能动作" | "直达文件（目录DNA + 简述）" | "网页智库" | "导航工作区";
+  group: "智能动作" | "精准段落直达" | "直达文件（目录DNA + 简述）" | "网页智库" | "导航工作区";
   title: string;
   subtitle: string;
   badge?: string;
@@ -71,12 +73,34 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
   const [query, setQuery] = useState("");
   const [activeIndex, setActiveIndex] = useState(0);
   const [fileHits, setFileHits] = useState<FileSearchHit[]>([]);
+  const [paraHits, setParaHits] = useState<
+    Array<{
+      source_kind: "file" | "web";
+      title: string;
+      target: string;
+      badge: string;
+      para_index: number;
+      heading: string;
+      snippet: string;
+      score: number;
+      matched_terms: string[];
+    }>
+  >([]);
+  const [paraMode, setParaMode] = useState<string>("lexical");
   const [aiWebHits, setAiWebHits] = useState<WebSearchHit[]>([]);
   const [aiAnswer, setAiAnswer] = useState<string>("");
   const [aiExpanded, setAiExpanded] = useState<string[]>([]);
   const [websites, setWebsites] = useState<SavedWebsite[]>([]);
   const [searchingFiles, setSearchingFiles] = useState(false);
   const [aiSearching, setAiSearching] = useState(false);
+  const [askingVault, setAskingVault] = useState(false);
+  const [vaultAnswer, setVaultAnswer] = useState<{
+    answer: string;
+    sources: Array<{ kind: "file" | "web"; label: string; title: string; subtitle: string; target: string; badge: string }>;
+    model_used: string;
+    elapsed_ms: number;
+  } | null>(null);
+  const [globalHotkey, setGlobalHotkey] = useState<string>("Alt+Space");
   const [clippingUrl, setClippingUrl] = useState(false);
   const inputRef = useRef<HTMLInputElement>(null);
   const reqSeqRef = useRef(0);
@@ -86,15 +110,36 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
     setQuery("");
     setActiveIndex(0);
     setFileHits([]);
+    setParaHits([]);
     setAiWebHits([]);
     setAiAnswer("");
     setAiExpanded([]);
+    setVaultAnswer(null);
     setTimeout(() => inputRef.current?.focus(), 20);
     api
       .listSavedWebsites()
       .then((list) => setWebsites(list))
       .catch(() => {});
+    api
+      .getGlobalHotkey()
+      .then((hk) => { if (hk) setGlobalHotkey(hk); })
+      .catch(() => {});
   }, [open]);
+
+  const runAskVault = async (rawQ?: string) => {
+    const q = (rawQ ?? query).trim();
+    if (!q || looksLikeUrl(q) || askingVault) return;
+    setAskingVault(true);
+    setVaultAnswer(null);
+    try {
+      const res = await api.askVault(q);
+      setVaultAnswer(res);
+    } catch (e) {
+      onNotify(`问智库失败：${String(e)}`);
+    } finally {
+      setAskingVault(false);
+    }
+  };
 
   const runAiSemanticSearch = async (rawQ?: string) => {
     const q = (rawQ ?? query).trim();
@@ -136,6 +181,7 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
     if (q.length < 1 || looksLikeUrl(q)) {
       reqSeqRef.current += 1;
       setFileHits([]);
+      setParaHits([]);
       setSearchingFiles(false);
       return;
     }
@@ -143,21 +189,33 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
     const seq = ++reqSeqRef.current;
     const timer = setTimeout(async () => {
       try {
-        const res = await api.smartFindFiles(q, {
-          deepContentScan: false,
-          autoBriefUnindexed: false,
-          useAiSemantic: false,
-          includeWebsites: false,
-          limit: 6,
-        });
+        const [res, paraRes] = await Promise.all([
+          api.smartFindFiles(q, {
+            deepContentScan: false,
+            autoBriefUnindexed: false,
+            useAiSemantic: false,
+            includeWebsites: false,
+            limit: 6,
+          }),
+          q.length >= 2 ? api.searchParagraphs(q, 4).catch(() => null) : Promise.resolve(null),
+        ]);
         if (seq !== reqSeqRef.current) return;
         setFileHits(res.hits);
+        if (paraRes) {
+          setParaHits(paraRes.hits);
+          setParaMode(paraRes.mode);
+        } else {
+          setParaHits([]);
+        }
       } catch {
-        if (seq === reqSeqRef.current) setFileHits([]);
+        if (seq === reqSeqRef.current) {
+          setFileHits([]);
+          setParaHits([]);
+        }
       } finally {
         if (seq === reqSeqRef.current) setSearchingFiles(false);
       }
-    }, 220);
+    }, 45);
     return () => clearTimeout(timer);
   }, [open, query]);
 
@@ -250,20 +308,33 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
       }
     } else if (qLow.length > 0) {
       const matchedWebs = websites
-        .filter(
-          (w) =>
-            w.title.toLowerCase().includes(qLow) ||
-            w.domain.toLowerCase().includes(qLow) ||
-            w.summary.toLowerCase().includes(qLow) ||
-            w.tags.some((t) => t.toLowerCase().includes(qLow))
-        )
-        .slice(0, 4);
+        .map((w) => {
+          const hay = [
+            w.title,
+            w.domain,
+            w.category,
+            w.site_type,
+            w.site_positioning,
+            w.summary,
+            ...(w.core_features || []),
+            ...(w.use_cases || []),
+            ...(w.tags || []),
+            w.user_note,
+          ]
+            .filter(Boolean)
+            .join(" ");
+          return { w, score: fuzzyScoreCjk(qLow, hay) };
+        })
+        .filter((x) => x.score > 0)
+        .sort((a, b) => b.score - a.score)
+        .slice(0, 5)
+        .map((x) => x.w);
       for (const w of matchedWebs) {
         list.push({
           id: `web-${w.id}`,
           group: "网页智库",
           title: w.title,
-          subtitle: `${w.domain} · ${w.summary}`,
+          subtitle: `${w.domain} · ${w.site_positioning || w.summary}`,
           badge: w.category,
           icon: <ExternalLink size={15} color="var(--sage)" />,
           onRun: () => {
@@ -276,6 +347,28 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
           },
         });
       }
+    }
+
+    // 3.5 Pinpoint Paragraph Hits (fuzzy memory -> exact passage inside long articles/files)
+    for (const p of paraHits) {
+      list.push({
+        id: `para-${p.source_kind}-${p.target}-${p.para_index}`,
+        group: "精准段落直达",
+        title: `${p.title} · 第 ${p.para_index} 段${p.heading ? `（${p.heading}）` : ""}`,
+        subtitle: p.snippet.replace(/\s+/g, " ").slice(0, 120),
+        badge: paraMode === "semantic+lexical" ? `向量 ${Math.round(p.score * 100)}%` : `段落 ${Math.round(p.score * 100)}%`,
+        icon: p.source_kind === "web" ? <Globe size={15} color="var(--seal-red)" /> : <FileText size={15} color="var(--cobalt)" />,
+        onRun: () => {
+          api.openPath(p.target);
+          onClose();
+        },
+        onAltRun: async () => {
+          try {
+            await navigator.clipboard.writeText(`${p.title}（第 ${p.para_index} 段）：\n${p.snippet}`);
+            onNotify("已复制命中段落原文");
+          } catch {}
+        },
+      });
     }
 
     // 4. Smart Actions
@@ -302,6 +395,28 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
         onRun: () => {
           onClose();
           onQuickIndexVault();
+        },
+      },
+      {
+        id: "act-rebuild-vector",
+        group: "智能动作",
+        title: "重建/增量更新段落级语义向量索引",
+        subtitle: "切分文档与网页正文段落（检测到本地 bge-m3 / nomic-embed-text 自动开启语义向量）",
+        badge: "段落索引",
+        icon: <Sparkles size={15} color="var(--seal-red)" />,
+        onRun: async () => {
+          onClose();
+          onNotify("正在后台增量构建段落级索引...");
+          try {
+            const st = await api.rebuildVectorIndex();
+            onNotify(
+              st.embedding_model
+                ? `段落向量索引完成：${st.indexed_sources} 份资料 / ${st.total_chunks} 段（模型 ${st.embedding_model}）`
+                : `段落索引完成：${st.indexed_sources} 份资料 / ${st.total_chunks} 段（纯词法模式；运行 ollama pull bge-m3 可解锁语义向量）`
+            );
+          } catch (e) {
+            onNotify(`段落索引构建失败：${String(e)}`);
+          }
         },
       },
       {
@@ -364,9 +479,7 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
 
     const matchText = (it: PaletteItem) =>
       !qLow ||
-      it.title.toLowerCase().includes(qLow) ||
-      it.subtitle.toLowerCase().includes(qLow) ||
-      (it.badge || "").toLowerCase().includes(qLow);
+      fuzzyScoreCjk(qLow, `${it.title} ${it.subtitle} ${it.badge || ""}`) > 0;
 
     list.push(...actions.filter(matchText));
     list.push(...navs.filter(matchText));
@@ -375,6 +488,8 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
   }, [
     query,
     fileHits,
+    paraHits,
+    paraMode,
     aiWebHits,
     aiSearching,
     websites,
@@ -447,7 +562,7 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
         onKeyDown={handleKeyDown}
       >
         <div className="palette-input-row">
-          {searchingFiles || aiSearching || clippingUrl ? (
+          {searchingFiles || aiSearching || askingVault || clippingUrl ? (
             <Loader2 size={16} color="var(--seal-red)" className="spin-icon" />
           ) : (
             <Search size={16} color="var(--seal-red)" />
@@ -455,21 +570,96 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
           <input
             ref={inputRef}
             className="palette-input"
-            placeholder="搜文件/目录DNA/网页，按 Shift+Enter 启动 AI 语义搜，或直接粘贴网址收录..."
+            placeholder={`全局 ${globalHotkey} 呼出 · 搜文件/网页（支持全拼/首字母如 bzxz）、粘贴网址，或点「问智库」...`}
             value={query}
             onChange={(e) => setQuery(e.target.value)}
           />
+          {query.trim().length >= 2 && !looksLikeUrl(query) && (
+            <button
+              className="btn btn-primary btn-sm"
+              style={{ padding: "4px 9px", fontSize: 11.5, flexShrink: 0 }}
+              disabled={askingVault}
+              title="跨本地文档与网页智库自动召回并由本地 Ollama 汇总回答"
+              onClick={() => runAskVault(query)}
+            >
+              <Sparkles size={12} />
+              <span>{askingVault ? "汇总中..." : "问智库"}</span>
+            </button>
+          )}
           {query && (
             <button
               className="btn btn-ghost btn-sm"
               style={{ padding: "2px 4px" }}
-              onClick={() => setQuery("")}
+              onClick={() => {
+                setQuery("");
+                setVaultAnswer(null);
+              }}
             >
               <X size={14} />
             </button>
           )}
           <kbd className="kbd-chip">Esc</kbd>
         </div>
+
+        {vaultAnswer && (
+          <div
+            className="palette-ai-banner"
+            style={{ maxHeight: 260, overflowY: "auto", lineHeight: 1.65 }}
+          >
+            <div
+              style={{
+                display: "flex",
+                alignItems: "center",
+                justifyContent: "space-between",
+                gap: 8,
+                marginBottom: 6,
+              }}
+            >
+              <div style={{ display: "flex", alignItems: "center", gap: 6, fontWeight: 600, color: "var(--seal-red)" }}>
+                <Sparkles size={13} />
+                <span>本地智库 AI 汇总问答</span>
+                {vaultAnswer.model_used && (
+                  <span className="font-mono" style={{ fontSize: 10.5, fontWeight: 400, color: "var(--ink-muted)" }}>
+                    {vaultAnswer.model_used} · {(vaultAnswer.elapsed_ms / 1000).toFixed(1)}s
+                  </span>
+                )}
+              </div>
+              <button
+                className="btn btn-ghost btn-sm"
+                style={{ fontSize: 11, padding: "2px 6px" }}
+                onClick={async () => {
+                  try {
+                    await navigator.clipboard.writeText(vaultAnswer.answer);
+                    onNotify("已复制智库回答");
+                  } catch {}
+                }}
+              >
+                复制答案
+              </button>
+            </div>
+            <div style={{ whiteSpace: "pre-wrap", fontSize: 13 }}>{vaultAnswer.answer}</div>
+            {vaultAnswer.sources.length > 0 && (
+              <div style={{ display: "flex", flexWrap: "wrap", gap: 6, marginTop: 8 }}>
+                {vaultAnswer.sources.map((src) => (
+                  <button
+                    key={`${src.kind}-${src.label}`}
+                    className="btn btn-ghost btn-sm"
+                    style={{ fontSize: 11, padding: "3px 8px", maxWidth: 260 }}
+                    title={src.subtitle || src.target}
+                    onClick={() => {
+                      api.openPath(src.target).catch(() => {});
+                    }}
+                  >
+                    <span style={{ color: "var(--seal-red)", fontWeight: 600 }}>[{src.label}]</span>
+                    <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                      {src.title}
+                    </span>
+                  </button>
+                ))}
+              </div>
+            )}
+          </div>
+        )}
 
         {aiAnswer && (
           <div className="palette-ai-banner">
@@ -504,8 +694,12 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
                   >
                     <div className="palette-item-icon">{item.icon}</div>
                     <div className="palette-item-body">
-                      <div className="palette-item-title">{item.title}</div>
-                      <div className="palette-item-sub">{item.subtitle}</div>
+                      <div className="palette-item-title">
+                        <HighlightText text={item.title} query={query} />
+                      </div>
+                      <div className="palette-item-sub">
+                        <HighlightText text={item.subtitle} query={query} />
+                      </div>
                     </div>
                     {item.onAltRun && (
                       <button

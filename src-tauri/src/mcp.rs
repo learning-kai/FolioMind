@@ -1,6 +1,5 @@
 use crate::config;
 use anyhow::{anyhow, Context, Result};
-use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -95,16 +94,11 @@ pub fn load_servers() -> Vec<McpServerConfig> {
 
 pub fn save_servers(servers: &[McpServerConfig]) -> Result<()> {
     let path = config::mcp_servers_path();
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
-    }
     let store = McpStore {
         servers: servers.to_vec(),
     };
-    let body = serde_json::to_string_pretty(&store)?;
-    let tmp = path.with_extension("json.tmp");
-    fs::write(&tmp, format!("{body}\n"))?;
-    fs::rename(&tmp, &path)?;
+    let body = format!("{}\n", serde_json::to_string_pretty(&store)?);
+    config::atomic_write_bytes(&path, body.as_bytes())?;
     Ok(())
 }
 
@@ -458,12 +452,12 @@ async fn http_exchange(
     if srv.url.trim().is_empty() {
         anyhow::bail!("HTTP/SSE MCP 缺少 URL 地址");
     }
-    let client = Client::builder()
-        .timeout(Duration::from_secs(timeout_secs))
-        .build()?;
+    let client = config::shared_http_client();
+    let req_timeout = Duration::from_secs(timeout_secs);
 
     let mut req = client
         .post(&srv.url)
+        .timeout(req_timeout)
         .header("Accept", "application/json, text/event-stream")
         .header("Content-Type", "application/json");
     for (k, v) in &srv.headers {
@@ -505,6 +499,7 @@ async fn http_exchange(
 
     let mut op_req = client
         .post(&srv.url)
+        .timeout(req_timeout)
         .header("Accept", "application/json, text/event-stream")
         .header("Content-Type", "application/json");
     if let Some(sid) = &session_id {

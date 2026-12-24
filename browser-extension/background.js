@@ -294,7 +294,135 @@ async function sendClipToDesktop(payload) {
   if (!res.ok || !data.ok) {
     throw new Error(data.error || `HTTP ${res.status}`);
   }
-  return data.item;
+  return { item: data.item, queued: Boolean(data.queued) };
+}
+
+function renderInPageToast(state, title, subtitle, durationMs) {
+  const HOST_ID = "foliomind-clip-toast-host";
+  let host = document.getElementById(HOST_ID);
+  if (!host) {
+    host = document.createElement("div");
+    host.id = HOST_ID;
+    host.style.cssText =
+      "position:fixed;top:18px;right:20px;z-index:2147483647;pointer-events:none;";
+    document.documentElement.appendChild(host);
+  }
+  const shadow = host.shadowRoot || host.attachShadow({ mode: "open" });
+  if (host.__fmTimer) {
+    clearTimeout(host.__fmTimer);
+    host.__fmTimer = null;
+  }
+
+  const palette = {
+    loading: { accent: "#B83B28", bg: "#FBF8F3", border: "rgba(184,59,40,0.28)", badge: "●" },
+    success: { accent: "#2E7D4F", bg: "#F7FBF8", border: "rgba(46,125,79,0.28)", badge: "✓" },
+    offline: { accent: "#A27B38", bg: "#FDFBF5", border: "rgba(162,123,56,0.32)", badge: "存" },
+    error: { accent: "#C62828", bg: "#FDF6F6", border: "rgba(198,40,40,0.32)", badge: "!" },
+  }[state] || { accent: "#B83B28", bg: "#FBF8F3", border: "rgba(184,59,40,0.28)", badge: "●" };
+
+  shadow.innerHTML = `
+    <style>
+      @keyframes fmSlideIn {
+        from { opacity: 0; transform: translateY(-10px) scale(0.97); }
+        to { opacity: 1; transform: translateY(0) scale(1); }
+      }
+      @keyframes fmPulse {
+        0%, 100% { opacity: 1; }
+        50% { opacity: 0.35; }
+      }
+      .pill {
+        pointer-events: auto;
+        cursor: pointer;
+        display: flex;
+        align-items: flex-start;
+        gap: 10px;
+        max-width: 340px;
+        padding: 11px 14px;
+        border-radius: 12px;
+        background: ${palette.bg};
+        border: 1px solid ${palette.border};
+        box-shadow: 0 10px 28px rgba(24, 20, 16, 0.14), 0 2px 6px rgba(24, 20, 16, 0.06);
+        font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+        color: #1F1C18;
+        animation: fmSlideIn 180ms cubic-bezier(0.2, 0.9, 0.3, 1);
+        transition: opacity 220ms ease, transform 220ms ease;
+      }
+      .pill.hide {
+        opacity: 0;
+        transform: translateY(-6px);
+      }
+      .dot {
+        width: 20px;
+        height: 20px;
+        border-radius: 999px;
+        background: ${palette.accent};
+        color: #fff;
+        font-size: 11px;
+        font-weight: 700;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        flex-shrink: 0;
+        margin-top: 1px;
+        ${state === "loading" ? "animation: fmPulse 1s infinite;" : ""}
+      }
+      .body { min-width: 0; }
+      .title {
+        font-size: 13px;
+        font-weight: 600;
+        line-height: 1.35;
+        color: #1F1C18;
+      }
+      .sub {
+        margin-top: 2px;
+        font-size: 11.5px;
+        line-height: 1.4;
+        color: #6E655A;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        display: -webkit-box;
+        -webkit-line-clamp: 2;
+        -webkit-box-orient: vertical;
+        word-break: break-word;
+      }
+    </style>
+    <div class="pill" id="fmPill" title="点击关闭">
+      <div class="dot">${palette.badge}</div>
+      <div class="body">
+        <div class="title"></div>
+        <div class="sub"></div>
+      </div>
+    </div>
+  `;
+  const titleEl = shadow.querySelector(".title");
+  const subEl = shadow.querySelector(".sub");
+  const pillEl = shadow.querySelector("#fmPill");
+  if (titleEl) titleEl.textContent = title || "";
+  if (subEl) {
+    subEl.textContent = subtitle || "";
+    if (!subtitle) subEl.style.display = "none";
+  }
+  const dismiss = () => {
+    if (pillEl) pillEl.classList.add("hide");
+    setTimeout(() => {
+      if (host && host.parentNode) host.remove();
+    }, 230);
+  };
+  if (pillEl) pillEl.addEventListener("click", dismiss);
+  if (durationMs > 0) {
+    host.__fmTimer = setTimeout(dismiss, durationMs);
+  }
+}
+
+async function showInPageToast(tabId, state, title, subtitle, durationMs = 2400) {
+  if (!tabId) return;
+  try {
+    await chrome.scripting.executeScript({
+      target: { tabId },
+      func: renderInPageToast,
+      args: [state, title, subtitle, durationMs],
+    });
+  } catch (_) {}
 }
 
 async function quickClipTab(tab, overrideSelection = "", overrideUrl = "") {
@@ -305,9 +433,26 @@ async function quickClipTab(tab, overrideSelection = "", overrideUrl = "") {
   }
 
   setBadge("...", "#B83B28");
+  const tabId = tab?.id;
+  showInPageToast(
+    tabId,
+    "loading",
+    "正在存入 FolioMind 智匣...",
+    tab?.title || targetUrl,
+    0
+  );
+
+  let payload = {
+    url: targetUrl,
+    title: tab?.title || "",
+    favicon_url: tab?.favIconUrl || "",
+    selected_text: overrideSelection || "",
+    user_note: "",
+    use_ai: true,
+  };
+
   try {
     const useAi = await getUseAiPref();
-    let payload;
     if (overrideUrl) {
       payload = {
         url: overrideUrl,
@@ -316,7 +461,7 @@ async function quickClipTab(tab, overrideSelection = "", overrideUrl = "") {
         use_ai: useAi,
       };
     } else {
-      const extracted = tab?.id ? await extractFromTab(tab.id) : null;
+      const extracted = tabId ? await extractFromTab(tabId) : null;
       payload = extracted
         ? {
             ...extracted,
@@ -334,23 +479,30 @@ async function quickClipTab(tab, overrideSelection = "", overrideUrl = "") {
           };
     }
 
-    const item = await sendClipToDesktop(payload);
+    const { item, queued } = await sendClipToDesktop(payload);
     setBadge("✓", "#2E7D4F", 3500);
-    notify(
-      item.ai_analyzed ? `已收录 · ${item.category}` : "已快速收录到网页智库",
-      `${item.title}\n${item.summary ? item.summary.slice(0, 72) : item.domain}`
-    );
+    const toastTitle = queued
+      ? "已秒存智匣 · 后台 AI 提炼中"
+      : item.ai_analyzed
+      ? `已收录 · ${item.category}`
+      : "已快速收录到网页智库";
+    const toastSub = queued
+      ? `${item.title || item.domain}（提炼完自动同步 Obsidian）`
+      : `${item.title}${item.summary ? " · " + item.summary.slice(0, 60) : ""}`;
+    showInPageToast(tabId, "success", toastTitle, toastSub, 2400);
+    notify(toastTitle, toastSub);
   } catch (err) {
     const msg = String(err || "");
     if (msg.includes("Failed to fetch")) {
       const qLen = await enqueueOfflineClip(payload);
       setBadge("存", "#A27B38", 4000);
-      notify(
-        "已离线暂存到浏览器队列",
-        `桌面端当前未启动，已暂存（共 ${qLen} 篇），下次打开 FolioMind 将自动同步入库。`
-      );
+      const offTitle = "桌面端未启动 · 已暂存离线队列";
+      const offSub = `当前共暂存 ${qLen} 篇，下次打开智匣将自动补传入库`;
+      showInPageToast(tabId, "offline", offTitle, offSub, 3200);
+      notify(offTitle, offSub);
     } else {
       setBadge("!", "#C62828", 4000);
+      showInPageToast(tabId, "error", "收藏到网页智库失败", msg.slice(0, 120), 3800);
       notify("收藏到网页智库失败", msg.slice(0, 120));
     }
   }
@@ -373,4 +525,47 @@ chrome.commands.onCommand.addListener(async (command) => {
       await quickClipTab(tab);
     }
   }
+});
+
+// Allow popup.js to hand off clips and extension reloads to the persistent service worker
+// so closing the popup immediately never cancels the operation.
+chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
+  if (!msg) return false;
+  if (msg.type === "RELOAD_EXTENSION") {
+    const sig = msg.remoteSig || "";
+    const ver = msg.remoteVer || "";
+    const updates = {};
+    if (sig) updates[EXT_SIG_KEY] = sig;
+    if (ver || sig) updates[EXT_RELOAD_GUARD_KEY] = `${ver}:${sig}`;
+    chrome.storage.local.set(updates).finally(() => {
+      sendResponse({ ok: true });
+      setTimeout(() => {
+        try {
+          chrome.runtime.reload();
+        } catch (_) {}
+      }, 120);
+    });
+    return true;
+  }
+  if (msg.type !== "CLIP_IN_BACKGROUND" || !msg.payload) {
+    return false;
+  }
+  setBadge("...", "#B83B28");
+  sendClipToDesktop(msg.payload)
+    .then(({ item, queued }) => {
+      setBadge("✓", "#2E7D4F", 3500);
+      sendResponse({ ok: true, queued, item });
+    })
+    .catch(async (err) => {
+      const errStr = String(err || "");
+      if (errStr.includes("Failed to fetch")) {
+        const qLen = await enqueueOfflineClip(msg.payload);
+        setBadge("存", "#A27B38", 4000);
+        sendResponse({ ok: true, offline: true, queueLen: qLen });
+      } else {
+        setBadge("!", "#C62828", 4000);
+        sendResponse({ ok: false, error: errStr });
+      }
+    });
+  return true;
 });

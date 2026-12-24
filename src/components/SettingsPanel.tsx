@@ -591,6 +591,7 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
         </div>
       </section>
 
+
       {/* Path Settings */}
       <section className="card">
         <h2 className="font-serif" style={{ fontSize: 18, marginBottom: 14 }}>

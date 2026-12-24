@@ -16,6 +16,7 @@ use tauri::{AppHandle, Emitter};
 
 const REMOTE_FILENAME: &str = "foliomind-web-vault.json";
 const TOMBSTONE_FILENAME: &str = "web_vault_tombstones.json";
+const MOBILE_INBOX_DIR: &str = "inbox_clips";
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 struct RemoteWebVaultPayload {
@@ -54,6 +55,14 @@ fn verified_dirs() -> &'static RwLock<HashSet<String>> {
 fn remote_etag_cache() -> &'static RwLock<HashMap<String, (String, RemoteWebVaultPayload)>> {
     static ETAGS: OnceLock<RwLock<HashMap<String, (String, RemoteWebVaultPayload)>>> = OnceLock::new();
     ETAGS.get_or_init(|| RwLock::new(HashMap::new()))
+}
+
+/// Drops cached WebDAV cloud payloads during idle tray standby.
+pub fn evict_idle_caches() {
+    if let Ok(mut guard) = remote_etag_cache().write() {
+        guard.clear();
+        guard.shrink_to_fit();
+    }
 }
 
 /// Generation counter for coalescing rapid consecutive background sync triggers (e.g., batch tab clip).
@@ -576,8 +585,19 @@ async fn do_sync_inner(cfg: &AppConfig, app: Option<&AppHandle>) -> Result<WebDa
         }
     }
 
-    let msg = if pulled == 0 && pushed == 0 && deleted == 0 {
+    // Pull any pending mobile (iPhone Shortcuts) clips dropped into WebDAV inbox_clips/
+    let mobile_pulled = pull_mobile_inbox_clips(cfg, &dir_url, &auth, app).await;
+
+    let msg = if pulled == 0 && pushed == 0 && deleted == 0 && mobile_pulled == 0 {
         format!("云端已是最新（共 {} 条）", merged_items.len())
+    } else if mobile_pulled > 0 {
+        format!(
+            "同步完成：接收 iPhone 分享 {} 条 · 拉取 {} 条 · 推送 {} 条（共 {} 条）",
+            mobile_pulled,
+            pulled,
+            pushed,
+            merged_items.len()
+        )
     } else {
         format!(
             "同步完成：拉取 {} 条 · 推送 {} 条 · 同步删除 {} 条（共 {} 条）",
@@ -617,4 +637,367 @@ pub fn trigger_background_sync(app: AppHandle, cfg: AppConfig) {
         }
         let _ = sync_web_vault(&cfg, Some(&app)).await;
     });
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+struct MobileInboxClip {
+    #[serde(default)]
+    url: String,
+    #[serde(default)]
+    title: String,
+    #[serde(default)]
+    note: String,
+    #[serde(default)]
+    text: String,
+    #[serde(default)]
+    source: String,
+}
+
+fn extract_first_url_and_note(raw_url: &str, raw_text: &str, raw_note: &str) -> (Option<String>, String) {
+    static URL_RE: OnceLock<regex::Regex> = OnceLock::new();
+    let re = URL_RE.get_or_init(|| {
+        regex::Regex::new(r#"https?://[^\s<>"'\]）)】]+"#).unwrap()
+    });
+
+    let combined = format!("{} {} {}", raw_url.trim(), raw_text.trim(), raw_note.trim());
+    let found_url = re.find(&combined).map(|m| {
+        m.as_str()
+            .trim_end_matches(|c: char| matches!(c, '.' | ',' | ';' | '，' | '。' | '!' | '！'))
+            .to_string()
+    });
+
+    let mut note_parts: Vec<String> = Vec::new();
+    for piece in [raw_note.trim(), raw_text.trim()] {
+        if piece.is_empty() {
+            continue;
+        }
+        let cleaned = if let Some(ref u) = found_url {
+            piece.replace(u.as_str(), "").trim().to_string()
+        } else {
+            piece.to_string()
+        };
+        if !cleaned.is_empty() && !note_parts.iter().any(|p| p == &cleaned) {
+            note_parts.push(cleaned);
+        }
+    }
+    (found_url, note_parts.join("\n"))
+}
+
+fn resolve_webdav_href(base_dir_url: &str, href: &str) -> Option<String> {
+    let trimmed = href.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+        return Some(trimmed.to_string());
+    }
+    if trimmed.starts_with('/') {
+        let parsed = reqwest::Url::parse(base_dir_url).ok()?;
+        let host = parsed.host_str()?;
+        let port = parsed.port().map(|p| format!(":{p}")).unwrap_or_default();
+        return Some(format!("{}://{}{}{}", parsed.scheme(), host, port, trimmed));
+    }
+    Some(format!("{}/{}", base_dir_url.trim_end_matches('/'), trimmed.trim_start_matches('/')))
+}
+
+fn collect_json_strings(val: &serde_json::Value, out: &mut Vec<String>) {
+    match val {
+        serde_json::Value::String(s) => {
+            let t = s.trim();
+            if !t.is_empty() {
+                out.push(t.to_string());
+            }
+        }
+        serde_json::Value::Array(arr) => {
+            for item in arr {
+                collect_json_strings(item, out);
+            }
+        }
+        serde_json::Value::Object(map) => {
+            for (_, v) in map {
+                collect_json_strings(v, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn save_mobile_text_note_to_obsidian(cfg: &AppConfig, title: &str, body: &str) -> PathBuf {
+    let base_dir = if !cfg.sync_root.trim().is_empty() && std::path::Path::new(&cfg.sync_root).exists() {
+        PathBuf::from(&cfg.sync_root).join("00_收件箱")
+    } else if !cfg.inbox_dir.trim().is_empty() {
+        PathBuf::from(&cfg.inbox_dir)
+    } else {
+        config::app_data_dir().join("mobile_notes")
+    };
+    let _ = fs::create_dir_all(&base_dir);
+    let ts = Local::now().format("%Y%m%d_%H%M%S").to_string();
+    let now_str = Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
+    let safe_title = if title.trim().is_empty() {
+        format!("iPhone 知识随手记 {ts}")
+    } else {
+        title.trim().to_string()
+    };
+    let file_path = base_dir.join(format!("iPhone_随手记_{ts}.md"));
+    let md = format!(
+        "---\ntitle: \"{}\"\nsource: iPhone\ncreated_at: {}\ntags:\n  - iPhone随手记\n  - 知识收件箱\n---\n\n# {}\n\n{}\n",
+        safe_title.replace('"', "'"),
+        now_str,
+        safe_title,
+        body.trim()
+    );
+    let _ = fs::write(&file_path, md);
+    file_path
+}
+
+fn emit_mobile_inbox_event(app: &AppHandle, kind: &str, ok: bool, message: impl Into<String>) {
+    let _ = app.emit(
+        "foliomind://web-job-done",
+        serde_json::json!({
+            "kind": kind,
+            "id": "",
+            "ok": ok,
+            "message": message.into(),
+        }),
+    );
+}
+
+/// Polls `{webdav_url}/inbox_clips/` for JSON or TXT files dropped by iPhone Shortcuts,
+/// dispatches each URL into FolioMind's non-blocking background AI + Obsidian knowledge pipeline
+/// (or saves pure text snippets as Obsidian notes), and deletes processed inbox files.
+async fn pull_mobile_inbox_clips(
+    cfg: &AppConfig,
+    dir_url: &str,
+    auth: &str,
+    app: Option<&AppHandle>,
+) -> usize {
+    let Some(app_handle) = app else {
+        return 0;
+    };
+    let inbox_dir_url = format!("{}/{}", dir_url.trim_end_matches('/'), MOBILE_INBOX_DIR);
+    let inbox_known = verified_dirs()
+        .read()
+        .map(|g| g.contains(&inbox_dir_url))
+        .unwrap_or(false);
+    if !inbox_known {
+        if ensure_remote_dir(&inbox_dir_url, auth).await.is_ok() {
+            if let Ok(mut g) = verified_dirs().write() {
+                g.insert(inbox_dir_url.clone());
+            }
+        } else {
+            return 0;
+        }
+    }
+
+    let client = config::shared_http_client();
+    let propfind = match Method::from_bytes(b"PROPFIND") {
+        Ok(m) => m,
+        Err(_) => return 0,
+    };
+    let propfind_body = r#"<?xml version="1.0" encoding="utf-8"?><D:propfind xmlns:D="DAV:"><D:prop><D:resourcetype/></D:prop></D:propfind>"#;
+    let resp = match client
+        .request(propfind, format!("{inbox_dir_url}/"))
+        .header("Authorization", auth)
+        .header("Depth", "1")
+        .header("Content-Type", "application/xml; charset=utf-8")
+        .body(propfind_body)
+        .timeout(Duration::from_secs(15))
+        .send()
+        .await
+    {
+        Ok(r) if matches!(r.status().as_u16(), 200 | 207) => r,
+        Ok(r) if r.status().as_u16() == 404 => return 0,
+        Ok(r) => {
+            emit_mobile_inbox_event(
+                app_handle,
+                "mobile_inbox",
+                false,
+                format!("📱 检查手机收件箱失败（WebDAV HTTP {}）", r.status().as_u16()),
+            );
+            return 0;
+        }
+        Err(e) => {
+            emit_mobile_inbox_event(
+                app_handle,
+                "mobile_inbox",
+                false,
+                format!("📱 检查手机收件箱网络失败：{e}"),
+            );
+            return 0;
+        }
+    };
+    let xml = resp.text().await.unwrap_or_default();
+    if xml.is_empty() {
+        return 0;
+    }
+
+    static HREF_RE: OnceLock<regex::Regex> = OnceLock::new();
+    let href_re = HREF_RE.get_or_init(|| {
+        regex::Regex::new(r"(?is)<(?:[a-z0-9_]+:)?href[^>]*>([^<]+)</(?:[a-z0-9_]+:)?href>").unwrap()
+    });
+
+    let mut file_urls: Vec<String> = Vec::new();
+    for cap in href_re.captures_iter(&xml) {
+        let raw_href = cap.get(1).map(|m| m.as_str().trim()).unwrap_or("");
+        if raw_href.is_empty() || raw_href.ends_with('/') {
+            continue;
+        }
+        let trimmed_href = raw_href.trim_end_matches('/');
+        if trimmed_href
+            .to_lowercase()
+            .ends_with(&format!("/{MOBILE_INBOX_DIR}"))
+        {
+            continue;
+        }
+        let file_name = trimmed_href.rsplit('/').next().unwrap_or("");
+        if file_name.is_empty() || file_name.starts_with('.') {
+            continue;
+        }
+        if let Some(full) = resolve_webdav_href(&inbox_dir_url, raw_href) {
+            if !file_urls.contains(&full) {
+                file_urls.push(full);
+            }
+        }
+    }
+
+    let mut processed = 0usize;
+    for item_url in file_urls.into_iter().take(20) {
+        let body_text = match client
+            .get(&item_url)
+            .header("Authorization", auth)
+            .timeout(Duration::from_secs(15))
+            .send()
+            .await
+        {
+            Ok(r) if r.status().is_success() => r.text().await.unwrap_or_default(),
+            Ok(r) => {
+                emit_mobile_inbox_event(
+                    app_handle,
+                    "mobile_inbox",
+                    false,
+                    format!("📱 拉取手机分享文件失败（HTTP {}）", r.status().as_u16()),
+                );
+                continue;
+            }
+            Err(e) => {
+                emit_mobile_inbox_event(
+                    app_handle,
+                    "mobile_inbox",
+                    false,
+                    format!("📱 拉取手机分享文件失败：{e}"),
+                );
+                continue;
+            }
+        };
+        let trimmed = body_text.trim();
+        if trimmed.is_empty() {
+            emit_mobile_inbox_event(
+                app_handle,
+                "mobile_inbox",
+                false,
+                "📱 收到一条空内容的 iPhone 分享（已跳过，请从 Safari/App「共享」菜单触发，不要直接点运行）",
+            );
+            let _ = client.delete(&item_url).header("Authorization", auth).send().await;
+            continue;
+        }
+
+        let (url_opt, title, raw_note, src_tag) =
+            if let Ok(clip) = serde_json::from_str::<MobileInboxClip>(trimmed) {
+                let (u, n) = extract_first_url_and_note(&clip.url, &clip.text, &clip.note);
+                let src = if clip.source.trim().is_empty() {
+                    "iPhone".to_string()
+                } else {
+                    clip.source.trim().to_string()
+                };
+                (u, clip.title, n, src)
+            } else if let Ok(val) = serde_json::from_str::<serde_json::Value>(trimmed) {
+                let mut parts: Vec<String> = Vec::new();
+                collect_json_strings(&val, &mut parts);
+                let joined = parts.join("\n");
+                let (u, n) = extract_first_url_and_note("", &joined, "");
+                (u, String::new(), n, "iPhone".to_string())
+            } else {
+                let (u, n) = extract_first_url_and_note("", trimmed, "");
+                (u, String::new(), n, "iPhone".to_string())
+            };
+
+        let tagged_note = if raw_note.trim().is_empty() {
+            format!("[{src_tag} 分享]")
+        } else {
+            format!("[{src_tag} 分享] {}", raw_note.trim())
+        };
+
+        let handled = if let Some(found_url) = url_opt {
+            match crate::queue_mobile_clip_in_background(
+                app_handle.clone(),
+                cfg.clone(),
+                found_url.clone(),
+                title,
+                tagged_note,
+            ) {
+                Ok(_) => {
+                    emit_mobile_inbox_event(
+                        app_handle,
+                        "mobile_inbox",
+                        true,
+                        format!("📱 收到 iPhone 分享，已加入后台 AI 提炼队列：{found_url}"),
+                    );
+                    true
+                }
+                Err(e) => {
+                    emit_mobile_inbox_event(
+                        app_handle,
+                        "mobile_inbox",
+                        false,
+                        format!("📱 iPhone 分享入队失败（{found_url}）：{e}"),
+                    );
+                    false
+                }
+            }
+        } else if !raw_note.trim().is_empty() {
+            let cfg_note = cfg.clone();
+            let title_note = title.clone();
+            let body_note = tagged_note.clone();
+            let app_note = app_handle.clone();
+            tokio::task::spawn_blocking(move || {
+                let saved_path = save_mobile_text_note_to_obsidian(&cfg_note, &title_note, &body_note);
+                let fname = saved_path
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("iPhone_随手记.md");
+                emit_mobile_inbox_event(
+                    &app_note,
+                    "mobile_note",
+                    true,
+                    format!("📱 已归档 iPhone 随手记到 Obsidian：{fname}"),
+                );
+                crate::win_utils::notify_toast(
+                    "📱 已归档 iPhone 知识随手记",
+                    if title_note.trim().is_empty() { "已写入 Obsidian 收件箱" } else { &title_note },
+                    "纯文本知识片段已自动转为 Markdown 笔记",
+                );
+            });
+            true
+        } else {
+            emit_mobile_inbox_event(
+                app_handle,
+                "mobile_inbox",
+                false,
+                "📱 收到一条空内容的 iPhone 分享（已跳过，请从 Safari/App「共享」菜单触发，不要直接点运行）",
+            );
+            true
+        };
+
+        if handled {
+            processed += 1;
+            let _ = client
+                .delete(&item_url)
+                .header("Authorization", auth)
+                .timeout(Duration::from_secs(10))
+                .send()
+                .await;
+        }
+    }
+
+    processed
 }

@@ -50,6 +50,7 @@ export interface WebDavSyncStatus {
   deleted: number;
 }
 
+
 export interface MoveRecord {
   batch_id: string;
   timestamp: string;

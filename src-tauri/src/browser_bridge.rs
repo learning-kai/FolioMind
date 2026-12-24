@@ -1,6 +1,5 @@
 use crate::watcher::SharedState;
 use crate::web_clipper::{self, BrowserClipInput};
-use crate::win_utils;
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -22,15 +21,25 @@ pub fn spawn_bridge_server(app: AppHandle, state: Arc<SharedState>) {
                 return;
             }
         };
+        let conn_limit = Arc::new(tokio::sync::Semaphore::new(32));
 
         loop {
             match listener.accept().await {
                 Ok((stream, _peer)) => {
+                    let Ok(permit) = conn_limit.clone().try_acquire_owned() else {
+                        drop(stream);
+                        continue;
+                    };
                     let _ = stream.set_nodelay(true);
                     let app_h = app.clone();
                     let st = state.clone();
                     tokio::spawn(async move {
-                        let _ = handle_connection(stream, app_h, st).await;
+                        let _permit = permit;
+                        let _ = tokio::time::timeout(
+                            std::time::Duration::from_secs(15),
+                            handle_connection(stream, app_h, st),
+                        )
+                        .await;
                     });
                 }
                 Err(_) => {
@@ -202,28 +211,18 @@ async fn handle_connection(
             match parsed {
                 Ok(input) => {
                     let cfg = state.config.read().await.clone();
-                    match web_clipper::clip_website_from_browser(&cfg, input).await {
-                        Ok(saved) => {
-                            let _ = app.emit("foliomind://web-clipped", saved.clone());
-                            crate::webdav_sync::trigger_background_sync(app.clone(), cfg.clone());
-                            let toast_title = saved.title.clone();
-                            let toast_sub = format!("{} · {}", saved.category, saved.domain);
+                    match crate::queue_browser_clip_in_background(app.clone(), cfg, input) {
+                        Ok(placeholder) => {
                             write_json(
                                 &mut stream,
                                 200,
                                 &json!({
                                     "ok": true,
-                                    "item": saved,
+                                    "queued": true,
+                                    "item": placeholder,
                                 }),
                             )
                             .await?;
-                            tokio::task::spawn_blocking(move || {
-                                win_utils::notify_toast(
-                                    "🌐 已收藏到 FolioMind 网页智库",
-                                    &toast_title,
-                                    &toast_sub,
-                                );
-                            });
                         }
                         Err(e) => {
                             write_json(
@@ -231,7 +230,7 @@ async fn handle_connection(
                                 500,
                                 &json!({
                                     "ok": false,
-                                    "error": e.to_string(),
+                                    "error": e,
                                 }),
                             )
                             .await?;

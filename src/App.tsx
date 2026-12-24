@@ -1,5 +1,5 @@
-import React, { Suspense, lazy, useCallback, useEffect, useState } from "react";
-import { RotateCcw, Upload, X } from "lucide-react";
+import React, { Suspense, lazy, useCallback, useEffect, useRef, useState } from "react";
+import { Check, Copy, RotateCcw, Sparkles, Upload, X } from "lucide-react";
 import type {
   AppConfig,
   MoveRecord,
@@ -56,16 +56,41 @@ const TAB_SHORTCUTS: NavTab[] = [
 ];
 
 export default function App() {
-  const [activeTab, setActiveTab] = useState<NavTab>("desk");
+  const [activeTab, setActiveTabState] = useState<NavTab>(() => {
+    try {
+      const saved = sessionStorage.getItem("foliomind_active_tab") as NavTab | null;
+      if (saved && TAB_SHORTCUTS.includes(saved)) return saved;
+    } catch {}
+    return "desk";
+  });
+  const [visitedTabs, setVisitedTabs] = useState<Record<NavTab, boolean>>(() => ({
+    desk: true,
+    search: activeTab === "search",
+    web: activeTab === "web",
+    rules: activeTab === "rules",
+    ledger: activeTab === "ledger",
+    atlas: activeTab === "atlas",
+    mcp: activeTab === "mcp",
+    settings: activeTab === "settings",
+  }));
+  const setActiveTab = useCallback((tab: NavTab) => {
+    setActiveTabState(tab);
+    setVisitedTabs((prev) => (prev[tab] ? prev : { ...prev, [tab]: true }));
+    try {
+      sessionStorage.setItem("foliomind_active_tab", tab);
+    } catch {}
+  }, []);
   const [config, setConfig] = useState<AppConfig | null>(null);
   const [stats, setStats] = useState<PillarStats | null>(null);
   const [runtime, setRuntime] = useState<WatcherRuntimeStatus | null>(null);
   const [history, setHistory] = useState<MoveRecord[]>([]);
   const [isDragging, setIsDragging] = useState(false);
   const [toasts, setToasts] = useState<ToastItem[]>([]);
+  const [copiedToastId, setCopiedToastId] = useState<number | null>(null);
+  const toastTimersRef = useRef<Map<number, number>>(new Map());
   const [paletteOpen, setPaletteOpen] = useState(false);
 
-  const [appVersion, setAppVersion] = useState<string>("1.1.0");
+  const [appVersion, setAppVersion] = useState<string>("1.3.0");
   const [updateInfo, setUpdateInfo] = useState<UpdateCheckResult | null>(null);
   const [updateProgress, setUpdateProgress] = useState<UpdateProgressPayload | null>(null);
   const [liveStage, setLiveStage] = useState<string | null>(null);
@@ -77,24 +102,51 @@ export default function App() {
   const [undoReason, setUndoReason] = useState("");
   const [undoBusy, setUndoBusy] = useState(false);
 
-  const notify = useCallback((msg: string, tone?: ToastTone) => {
-    const inferred: ToastTone =
-      tone ||
-      (msg.includes("失败") || msg.includes("异常") || msg.includes("无法")
-        ? "error"
-        : msg.includes("完成") || msg.includes("已保存") || msg.includes("已收录") || msg.includes("已复制")
-        ? "success"
-        : "info");
-    const id = Date.now() + Math.floor(Math.random() * 1000);
-    setToasts((prev) => [...prev.slice(-2), { id, msg, tone: inferred }]);
-    setTimeout(() => {
-      setToasts((prev) => prev.filter((t) => t.id !== id));
-    }, 4500);
+  const dismissToast = useCallback((id: number) => {
+    const timer = toastTimersRef.current.get(id);
+    if (timer !== undefined) {
+      window.clearTimeout(timer);
+      toastTimersRef.current.delete(id);
+    }
+    setToasts((prev) => prev.filter((t) => t.id !== id));
   }, []);
 
-  const dismissToast = (id: number) => {
-    setToasts((prev) => prev.filter((t) => t.id !== id));
-  };
+  const scheduleToastDismiss = useCallback(
+    (id: number, ms: number) => {
+      const existing = toastTimersRef.current.get(id);
+      if (existing !== undefined) window.clearTimeout(existing);
+      const timer = window.setTimeout(() => {
+        toastTimersRef.current.delete(id);
+        setToasts((prev) => prev.filter((t) => t.id !== id));
+      }, ms);
+      toastTimersRef.current.set(id, timer);
+    },
+    []
+  );
+
+  const pauseToastTimer = useCallback((id: number) => {
+    const existing = toastTimersRef.current.get(id);
+    if (existing !== undefined) {
+      window.clearTimeout(existing);
+      toastTimersRef.current.delete(id);
+    }
+  }, []);
+
+  const notify = useCallback(
+    (msg: string, tone?: ToastTone) => {
+      const inferred: ToastTone =
+        tone ||
+        (msg.includes("失败") || msg.includes("异常") || msg.includes("无法")
+          ? "error"
+          : msg.includes("完成") || msg.includes("已保存") || msg.includes("已收录") || msg.includes("已复制")
+          ? "success"
+          : "info");
+      const id = Date.now() + Math.floor(Math.random() * 1000);
+      setToasts((prev) => [...prev.slice(-2), { id, msg, tone: inferred }]);
+      scheduleToastDismiss(id, inferred === "error" ? 8000 : 4500);
+    },
+    [scheduleToastDismiss]
+  );
 
   const refreshAll = useCallback(async () => {
     try {
@@ -125,6 +177,15 @@ export default function App() {
 
   useEffect(() => {
     refreshAll();
+    api
+      .consumePendingOpenPalette()
+      .then((shouldOpen) => {
+        if (shouldOpen) setPaletteOpen(true);
+      })
+      .catch(() => {});
+    const unlistenOpenPalettePromise = api.onOpenPalette(() => {
+      setPaletteOpen(true);
+    });
     const timer = setInterval(() => {
       // Pause background IPC polling while minimized to tray or hidden
       if (document.visibilityState === "visible") {
@@ -140,12 +201,18 @@ export default function App() {
     return () => {
       clearInterval(timer);
       document.removeEventListener("visibilitychange", onVisibility);
+      unlistenOpenPalettePromise.then((u) => u()).catch(() => {});
     };
   }, [refreshAll, refreshRuntimeOnly]);
 
-  // Global Keyboard Shortcuts: Ctrl+K (Palette) & Ctrl+1..8 (Tabs)
+  // Global Keyboard Shortcuts: Ctrl+K (Palette), Ctrl+1..8 (Tabs), `/` (Instant Search), Esc (Modals)
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape" && undoOpen && !undoBusy) {
+        e.preventDefault();
+        setUndoOpen(false);
+        return;
+      }
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k") {
         e.preventDefault();
         setPaletteOpen((prev) => !prev);
@@ -157,12 +224,41 @@ export default function App() {
           e.preventDefault();
           setPaletteOpen(false);
           setActiveTab(TAB_SHORTCUTS[idx]);
+          return;
         }
+      }
+      const tag = (e.target as HTMLElement | null)?.tagName?.toLowerCase();
+      const isEditing =
+        tag === "input" || tag === "textarea" || (e.target as HTMLElement | null)?.isContentEditable;
+      if (!isEditing && !e.ctrlKey && !e.metaKey && !e.altKey && e.key === "/") {
+        e.preventDefault();
+        setPaletteOpen(false);
+        setActiveTab("search");
+        window.setTimeout(() => window.dispatchEvent(new CustomEvent("foliomind:focus-search")), 40);
       }
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, []);
+  }, [setActiveTab, undoOpen, undoBusy]);
+
+  // Global Paste-URL-Anywhere: pressing Ctrl+V with a URL outside text inputs queues an instant background clip
+  useEffect(() => {
+    const onPaste = (e: ClipboardEvent) => {
+      const tag = (e.target as HTMLElement | null)?.tagName?.toLowerCase();
+      const isEditing =
+        tag === "input" || tag === "textarea" || (e.target as HTMLElement | null)?.isContentEditable;
+      if (isEditing || paletteOpen || undoOpen) return;
+      const text = e.clipboardData?.getData("text/plain")?.trim() || "";
+      if (!/^https?:\/\/[^\s]+$/i.test(text)) return;
+      e.preventDefault();
+      api
+        .queueClipWebsite(text, "")
+        .then(() => notify(`⚡ 已秒存网址并加入后台 AI 提炼队列：${text.slice(0, 60)}`, "success"))
+        .catch((err) => notify(`秒存网址失败：${String(err)}`, "error"));
+    };
+    window.addEventListener("paste", onPaste);
+    return () => window.removeEventListener("paste", onPaste);
+  }, [notify, paletteOpen, undoOpen]);
 
   // Live Rust backend events + Smart Updater events + Native OS drag-and-drop
   useEffect(() => {
@@ -375,10 +471,19 @@ export default function App() {
           height: "100vh",
           display: "grid",
           placeItems: "center",
+          background: "var(--paper-bg)",
           color: "var(--ink-secondary)",
         }}
       >
-        正在唤醒 FolioMind Rust 核心引擎...
+        <div style={{ display: "flex", flexDirection: "column", alignItems: "center", gap: 12 }}>
+          <div className="wake-pulse-badge">
+            <Sparkles size={20} color="var(--seal-red)" />
+          </div>
+          <div className="font-serif" style={{ fontSize: 16, fontWeight: 700, color: "var(--ink-primary)" }}>
+            FolioMind 智匣
+          </div>
+          <div style={{ fontSize: 12.5, opacity: 0.78 }}>正在连接本地 Rust 核心引擎...</div>
+        </div>
       </div>
     );
   }
@@ -399,9 +504,10 @@ export default function App() {
       />
 
       <main className="main-viewport">
-        <div key={activeTab} className="view-fade">
-          <Suspense fallback={<div className="card empty-state">正在加载工作区...</div>}>
-            {activeTab === "desk" && (
+        <Suspense fallback={<div className="card empty-state">正在加载工作区...</div>}>
+          {/* Lazy-mounted keep-alive tabs: 0ms tab switching with 100% preserved search/scroll state */}
+          {visitedTabs.desk && (
+            <div className="view-fade" style={{ display: activeTab === "desk" ? "block" : "none" }}>
               <CommandDesk
                 config={config}
                 stats={stats}
@@ -415,22 +521,40 @@ export default function App() {
                 onSelectTab={setActiveTab}
                 onNotify={notify}
               />
-            )}
-            {activeTab === "search" && (
+            </div>
+          )}
+          {visitedTabs.search && (
+            <div className="view-fade" style={{ display: activeTab === "search" ? "block" : "none" }}>
               <FileSearchPanel config={config} liveStage={liveStage} onNotify={notify} />
-            )}
-            {activeTab === "web" && (
+            </div>
+          )}
+          {visitedTabs.web && (
+            <div className="view-fade" style={{ display: activeTab === "web" ? "block" : "none" }}>
               <WebVaultPanel liveStage={liveStage} onNotify={notify} />
-            )}
-            {activeTab === "rules" && <RulesEditor onNotify={notify} />}
-            {activeTab === "ledger" && (
+            </div>
+          )}
+          {visitedTabs.rules && (
+            <div className="view-fade" style={{ display: activeTab === "rules" ? "block" : "none" }}>
+              <RulesEditor onNotify={notify} />
+            </div>
+          )}
+          {visitedTabs.ledger && (
+            <div className="view-fade" style={{ display: activeTab === "ledger" ? "block" : "none" }}>
               <ActivityLedger history={history} onOpenUndoModal={openUndoModal} />
-            )}
-            {activeTab === "atlas" && (
+            </div>
+          )}
+          {visitedTabs.atlas && (
+            <div className="view-fade" style={{ display: activeTab === "atlas" ? "block" : "none" }}>
               <AtlasPanel config={config} stats={stats} onNotify={notify} />
-            )}
-            {activeTab === "mcp" && <McpPanel config={config} onNotify={notify} />}
-            {activeTab === "settings" && (
+            </div>
+          )}
+          {visitedTabs.mcp && (
+            <div className="view-fade" style={{ display: activeTab === "mcp" ? "block" : "none" }}>
+              <McpPanel config={config} onNotify={notify} />
+            </div>
+          )}
+          {visitedTabs.settings && (
+            <div className="view-fade" style={{ display: activeTab === "settings" ? "block" : "none" }}>
               <SettingsPanel
                 config={config}
                 runtime={runtime}
@@ -442,9 +566,9 @@ export default function App() {
                 onRefreshRuntime={refreshRuntimeOnly}
                 onNotify={notify}
               />
-            )}
-          </Suspense>
-        </div>
+            </div>
+          )}
+        </Suspense>
       </main>
 
       {/* Global Ctrl+K Command Palette */}
@@ -498,10 +622,17 @@ export default function App() {
             <div className="form-group">
               <label className="form-label">告诉 AI 为什么这次分错了（选填，将永久写入你的规则记忆）</label>
               <input
+                autoFocus
                 className="text-input"
-                placeholder="例如：这类外部范例应该放到 写作模板与参考范例，不要放进本人正式提交目录"
+                placeholder="例如：这类外部范例应该放到 写作模板与参考范例，不要放进本人正式提交目录（回车直接撤回）"
                 value={undoReason}
                 onChange={(e) => setUndoReason(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter" && !undoBusy) {
+                    e.preventDefault();
+                    confirmUndo();
+                  }
+                }}
               />
             </div>
             <div style={{ display: "flex", justifyContent: "flex-end", gap: 8, marginTop: 16 }}>
@@ -536,18 +667,25 @@ export default function App() {
             color: "var(--ink-primary)",
           }}
         >
-          <span
-            style={{
-              width: 8,
-              height: 8,
-              borderRadius: "50%",
-              background: "var(--seal-red)",
-              display: "inline-block",
-            }}
-          />
-          <span style={{ fontWeight: 600 }}>
-            后台深度识别中 · 剩余 {bgWebJobs.length} 项
-          </span>
+          <span className="live-dot-pulse" />
+          <div style={{ display: "flex", flexDirection: "column", gap: 1, maxWidth: 260 }}>
+            <span style={{ fontWeight: 600 }}>
+              后台深度识别中 · 剩余 {bgWebJobs.length} 项
+            </span>
+            {liveStage && (
+              <span
+                style={{
+                  fontSize: 11,
+                  color: "var(--ink-secondary)",
+                  overflow: "hidden",
+                  textOverflow: "ellipsis",
+                  whiteSpace: "nowrap",
+                }}
+              >
+                {liveStage}
+              </span>
+            )}
+          </div>
           <button
             className="btn btn-ghost btn-sm"
             style={{ padding: "2px 8px", fontSize: 12 }}
@@ -570,17 +708,36 @@ export default function App() {
         </div>
       )}
 
-      {/* Multi-Toast Notification Stack */}
+      {/* Multi-Toast Notification Stack (hover-to-pause + copyable errors) */}
       {toasts.length > 0 && (
         <div className="toast-stack">
           {toasts.map((t) => (
             <div
               key={t.id}
               className={`inapp-toast tone-${t.tone}`}
+              onMouseEnter={() => pauseToastTimer(t.id)}
+              onMouseLeave={() => scheduleToastDismiss(t.id, t.tone === "error" ? 3500 : 2000)}
               onClick={() => dismissToast(t.id)}
-              title="点击关闭提示"
+              title="悬停可暂停消失 · 点击关闭"
+              style={{ display: "flex", alignItems: "center", gap: 10 }}
             >
-              <span>{t.msg}</span>
+              <span style={{ flex: 1 }}>{t.msg}</span>
+              {t.tone === "error" && (
+                <button
+                  type="button"
+                  className="btn btn-ghost btn-sm"
+                  style={{ padding: "2px 6px", fontSize: 11, flexShrink: 0 }}
+                  title="复制报错内容"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    navigator.clipboard?.writeText(t.msg).catch(() => {});
+                    setCopiedToastId(t.id);
+                    window.setTimeout(() => setCopiedToastId((cur) => (cur === t.id ? null : cur)), 1500);
+                  }}
+                >
+                  {copiedToastId === t.id ? <Check size={12} /> : <Copy size={12} />}
+                </button>
+              )}
             </div>
           ))}
         </div>

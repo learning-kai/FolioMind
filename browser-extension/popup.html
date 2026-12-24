@@ -26,10 +26,13 @@
     <!-- Extension Auto-Update Banner (shown when newer local extension files are detected) -->
     <section id="updateBanner" class="offline-banner hidden" style="border-color: rgba(184,59,40,0.45); background: rgba(184,59,40,0.06);">
       <div class="offline-title" id="updateBannerTitle">发现新版 FolioMind 浏览器插件</div>
-      <p class="offline-desc">
-        检测到桌面端插件目录已更新，点击下方按钮立即原地热更新，无需手动去扩展管理页刷新。
+      <p class="offline-desc" id="updateBannerDesc">
+        检测到桌面端插件目录已更新，可尝试原地热重载；若 Edge 限制清单版本刷新，请点右侧直达扩展页点一次「重新加载」。
       </p>
-      <button id="reloadExtBtn" class="btn-outline-sm">一键热更新插件</button>
+      <div style="display:flex; gap:8px; align-items:center; flex-wrap:wrap;">
+        <button id="reloadExtBtn" class="btn-outline-sm">一键热重载</button>
+        <button id="openExtPageBtn" class="btn-outline-sm">直达扩展页刷新</button>
+      </div>
     </section>
 
     <!-- Offline Help Banner (shown only when desktop app is not running) -->

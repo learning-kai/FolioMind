@@ -15,7 +15,7 @@ use std::io::Cursor;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant, UNIX_EPOCH};
-use tauri::{AppHandle, Emitter};
+use tauri::{AppHandle, Emitter, Manager};
 use tokio::sync::RwLock;
 use walkdir::WalkDir;
 
@@ -24,9 +24,23 @@ const WECHAT_DOC_EXTS: &[&str] = &[
 ];
 const SCREENSHOT_EXTS: &[&str] = &[".png", ".jpg", ".jpeg", ".webp"];
 
+/// Panic-safe & cancel-safe RAII guard for `SharedState::busy`.
+/// Eliminates TOCTOU races and permanent organizer deadlocks.
+pub struct BusyGuard {
+    state: Arc<SharedState>,
+}
+
+impl Drop for BusyGuard {
+    fn drop(&mut self) {
+        self.state
+            .busy
+            .store(false, std::sync::atomic::Ordering::Release);
+    }
+}
+
 pub struct SharedState {
     pub config: RwLock<AppConfig>,
-    pub busy: RwLock<bool>,
+    pub busy: std::sync::atomic::AtomicBool,
     pub current_stage: RwLock<String>,
     pub last_activity: RwLock<Option<String>>,
     pub wechat_baseline_count: RwLock<usize>,
@@ -37,7 +51,7 @@ impl SharedState {
     pub fn new(cfg: AppConfig) -> Self {
         Self {
             config: RwLock::new(cfg),
-            busy: RwLock::new(false),
+            busy: std::sync::atomic::AtomicBool::new(false),
             current_stage: RwLock::new("待命中 · 5 合 1 静默守护已就绪".to_string()),
             last_activity: RwLock::new(None),
             wechat_baseline_count: RwLock::new(0),
@@ -45,10 +59,28 @@ impl SharedState {
         }
     }
 
+    pub fn is_busy(&self) -> bool {
+        self.busy.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    pub fn try_acquire_busy(self: &Arc<Self>) -> Option<BusyGuard> {
+        self.busy
+            .compare_exchange(
+                false,
+                true,
+                std::sync::atomic::Ordering::AcqRel,
+                std::sync::atomic::Ordering::Acquire,
+            )
+            .ok()
+            .map(|_| BusyGuard {
+                state: Arc::clone(self),
+            })
+    }
+
     pub async fn status(&self) -> WatcherRuntimeStatus {
         WatcherRuntimeStatus {
             running: *self.running.read().await,
-            busy: *self.busy.read().await,
+            busy: self.is_busy(),
             current_stage: self.current_stage.read().await.clone(),
             last_activity: self.last_activity.read().await.clone(),
             wechat_baseline_count: *self.wechat_baseline_count.read().await,
@@ -75,21 +107,14 @@ fn load_watcher_state() -> WatcherState {
 
 fn save_watcher_state(ws: &WatcherState) {
     let p = config::watcher_state_path();
-    if let Some(parent) = p.parent() {
-        let _ = fs::create_dir_all(parent);
-    }
-    let tmp = p.with_extension("json.tmp");
     if let Ok(body) = serde_json::to_string_pretty(ws) {
-        if fs::write(&tmp, body).is_ok() {
-            let _ = fs::rename(&tmp, &p);
-        }
+        let _ = config::atomic_write_bytes(&p, body.as_bytes());
     }
 }
 
-fn mtime_ns(p: &Path) -> i64 {
-    fs::metadata(p)
+fn mtime_ns_from_meta(m: &fs::Metadata) -> i64 {
+    m.modified()
         .ok()
-        .and_then(|m| m.modified().ok())
         .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
         .map(|d| d.as_nanos() as i64)
         .unwrap_or(0)
@@ -112,7 +137,7 @@ fn collect_wechat_docs(root: &Path, recent_only: bool) -> Vec<(PathBuf, i64, u64
                 if !name.starts_with("~$") && WECHAT_DOC_EXTS.iter().any(|e| *e == ext) {
                     if let Ok(m) = entry.metadata() {
                         if m.len() > 0 {
-                            results.push((p.clone(), mtime_ns(&p), m.len()));
+                            results.push((p.clone(), mtime_ns_from_meta(&m), m.len()));
                         }
                     }
                 }
@@ -140,7 +165,7 @@ fn collect_wechat_docs(root: &Path, recent_only: bool) -> Vec<(PathBuf, i64, u64
             }
             if let Ok(m) = entry.metadata() {
                 if m.len() > 0 {
-                    results.push((entry.path().to_path_buf(), mtime_ns(entry.path()), m.len()));
+                    results.push((entry.path().to_path_buf(), mtime_ns_from_meta(&m), m.len()));
                 }
             }
         }
@@ -359,8 +384,8 @@ fn poll_bookmarks(cfg: &AppConfig, ws: &mut WatcherState, app: &AppHandle) {
             for prof in rd.flatten() {
                 for f in ["Bookmarks", "AccountBookmarks"] {
                     let fp = prof.path().join(f);
-                    if fp.is_file() {
-                        cur.insert(norm_path_key(&fp), mtime_ns(&fp));
+                    if let Ok(meta) = fs::metadata(&fp) {
+                        cur.insert(norm_path_key(&fp), mtime_ns_from_meta(&meta));
                     }
                 }
             }
@@ -450,23 +475,30 @@ pub fn spawn_background_daemon(app: AppHandle, state: Arc<SharedState>) {
         let mut last_wechat = Instant::now() - Duration::from_secs(60);
         let mut last_ss = Instant::now() - Duration::from_secs(60);
         let mut last_bm = Instant::now() - Duration::from_secs(60);
+        let mut last_mem_trim = Instant::now();
+        let mut idle_sleep_secs: u64 = 2;
 
         loop {
-            tokio::time::sleep(Duration::from_secs(2)).await;
+            tokio::time::sleep(Duration::from_secs(idle_sleep_secs)).await;
             if !*state.running.read().await {
+                idle_sleep_secs = 15;
                 continue;
             }
 
+            let in_standby = app.get_webview_window("main").is_none();
             let cfg = state.config.read().await.clone();
+            let wechat_interval = if in_standby { 30 } else { 10 };
+            let ss_interval = if in_standby { 20 } else { 6 };
+            let bm_interval = if in_standby { 120 } else { 30 };
 
-            // 1. WeChat safe copy (every 10s)
-            if last_wechat.elapsed() >= Duration::from_secs(10) {
+            // 1. WeChat safe copy (10s active / 30s standby; skipped when disabled)
+            if cfg.enable_wechat_copy && last_wechat.elapsed() >= Duration::from_secs(wechat_interval) {
                 last_wechat = Instant::now();
                 poll_wechat(&cfg, &mut ws, &mut pending_sizes, &state, &app).await;
             }
 
             // 2. Inbox v3.0 Smart Organizer (every 2s + 3s debounce)
-            if cfg.enable_inbox_watcher && !*state.busy.read().await {
+            if cfg.enable_inbox_watcher && !state.is_busy() {
                 let now = Instant::now();
                 let items: Vec<String> = organizer::list_pending_inbox_paths(&cfg)
                     .into_iter()
@@ -492,40 +524,42 @@ pub fn spawn_background_daemon(app: AppHandle, state: Arc<SharedState>) {
                     .map(|t| now.duration_since(t) >= Duration::from_secs(3))
                     .unwrap_or(false)
                 {
-                    *state.busy.write().await = true;
-                    let app_clone = app.clone();
-                    let res = organizer::process_inbox(&cfg, |msg| {
-                        emit_live(&app_clone, "stage", msg);
-                    })
-                    .await;
-                    *state.busy.write().await = false;
+                    if let Some(_busy_guard) = state.try_acquire_busy() {
+                        let app_clone = app.clone();
+                        let res = organizer::process_inbox(&cfg, |msg| {
+                            emit_live(&app_clone, "stage", msg);
+                        })
+                        .await;
+                        drop(_busy_guard);
+                        organizer::invalidate_pillar_stats_cache();
 
-                    match res {
-                        Ok(recs) if !recs.is_empty() => {
-                            let pdfs: Vec<String> = recs
-                                .iter()
-                                .filter(|r| r.action == "moved" && r.dst.to_lowercase().ends_with(".pdf"))
-                                .map(|r| r.dst.clone())
-                                .collect();
-                            spawn_auto_ocr_if_scanned(cfg.clone(), pdfs, app.clone());
-                            let summary = format!("已完成 {} 项深度归档", recs.len());
-                            *state.last_activity.write().await =
-                                Some(format!("{} · {summary}", Local::now().format("%H:%M:%S")));
-                            *state.current_stage.write().await =
-                                "待命中 · 5 合 1 静默守护已就绪".to_string();
-                            emit_live(&app, "batch_done", &summary);
-                        }
-                        Ok(_) => {
-                            *state.current_stage.write().await =
-                                "待命中 · 5 合 1 静默守护已就绪".to_string();
-                        }
-                        Err(e) => {
-                            for n in &items {
-                                cooldown.insert(n.clone(), Instant::now());
+                        match res {
+                            Ok(recs) if !recs.is_empty() => {
+                                let pdfs: Vec<String> = recs
+                                    .iter()
+                                    .filter(|r| r.action == "moved" && r.dst.to_lowercase().ends_with(".pdf"))
+                                    .map(|r| r.dst.clone())
+                                    .collect();
+                                spawn_auto_ocr_if_scanned(cfg.clone(), pdfs, app.clone());
+                                let summary = format!("已完成 {} 项深度归档", recs.len());
+                                *state.last_activity.write().await =
+                                    Some(format!("{} · {summary}", Local::now().format("%H:%M:%S")));
+                                *state.current_stage.write().await =
+                                    "待命中 · 5 合 1 静默守护已就绪".to_string();
+                                emit_live(&app, "batch_done", &summary);
                             }
-                            let err_s = format!("整理遇到异常（60s 后重试）: {e}");
-                            *state.current_stage.write().await = err_s.clone();
-                            emit_live(&app, "error", &err_s);
+                            Ok(_) => {
+                                *state.current_stage.write().await =
+                                    "待命中 · 5 合 1 静默守护已就绪".to_string();
+                            }
+                            Err(e) => {
+                                for n in &items {
+                                    cooldown.insert(n.clone(), Instant::now());
+                                }
+                                let err_s = format!("整理遇到异常（60s 后重试）: {e}");
+                                *state.current_stage.write().await = err_s.clone();
+                                emit_live(&app, "error", &err_s);
+                            }
                         }
                     }
                     last_snapshot.clear();
@@ -533,16 +567,30 @@ pub fn spawn_background_daemon(app: AppHandle, state: Arc<SharedState>) {
                 }
             }
 
-            // 3. Screenshots auto-organize (every 6s, when not busy)
-            if !*state.busy.read().await && last_ss.elapsed() >= Duration::from_secs(6) {
+            // 3. Screenshots auto-organize (6s active / 20s standby; skipped when disabled)
+            if cfg.enable_screenshots_watcher
+                && !state.is_busy()
+                && last_ss.elapsed() >= Duration::from_secs(ss_interval)
+            {
                 last_ss = Instant::now();
                 poll_screenshots(&cfg, &mut ws, &mut pending_sizes, &app).await;
             }
 
-            // 4. Bookmarks auto-sync (every 30s)
-            if last_bm.elapsed() >= Duration::from_secs(30) {
+            // 4. Bookmarks auto-sync (30s active / 120s standby)
+            if last_bm.elapsed() >= Duration::from_secs(bm_interval) {
                 last_bm = Instant::now();
                 poll_bookmarks(&cfg, &mut ws, &app);
+            }
+
+            // 5. Adaptive idle backoff + periodic memory trim in tray standby
+            if in_standby && last_snapshot.is_empty() && !state.is_busy() {
+                idle_sleep_secs = (idle_sleep_secs * 2).min(12);
+                if last_mem_trim.elapsed() >= Duration::from_secs(300) {
+                    last_mem_trim = Instant::now();
+                    crate::evict_all_idle_caches_and_trim();
+                }
+            } else {
+                idle_sleep_secs = 2;
             }
         }
     });

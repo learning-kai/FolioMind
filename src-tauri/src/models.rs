@@ -130,6 +130,7 @@ pub struct WebDavSyncStatus {
     pub deleted: usize,
 }
 
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PlanDecision {
     #[serde(default)]

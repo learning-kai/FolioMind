@@ -212,6 +212,59 @@ export const api = {
   onUpdateAvailable: (cb: (ev: UpdateCheckResult) => void): Promise<UnlistenFn> =>
     listen<UpdateCheckResult>("foliomind://update-available", (e) => cb(e.payload)),
 
+  onOpenPalette: (cb: () => void): Promise<UnlistenFn> =>
+    listen("foliomind://open-palette", () => cb()),
+
+  consumePendingOpenPalette: () =>
+    invoke<boolean>("consume_pending_open_palette_cmd"),
+
+  getGlobalHotkey: () =>
+    invoke<string>("get_global_hotkey_cmd"),
+
+  askVault: (question: string) =>
+    invoke<{
+      answer: string;
+      sources: Array<{
+        kind: "file" | "web";
+        label: string;
+        title: string;
+        subtitle: string;
+        target: string;
+        badge: string;
+      }>;
+      model_used: string;
+      elapsed_ms: number;
+    }>("ask_vault_cmd", { question }),
+
+  searchParagraphs: (query: string, limit = 6) =>
+    invoke<{
+      hits: Array<{
+        source_kind: "file" | "web";
+        title: string;
+        target: string;
+        badge: string;
+        para_index: number;
+        heading: string;
+        snippet: string;
+        score: number;
+        matched_terms: string[];
+      }>;
+      total_chunks: number;
+      indexed_sources: number;
+      embedding_model: string | null;
+      mode: "semantic+lexical" | "lexical";
+      elapsed_ms: number;
+    }>("search_paragraphs_cmd", { query, limit }),
+
+  rebuildVectorIndex: () =>
+    invoke<{
+      total_chunks: number;
+      indexed_sources: number;
+      newly_indexed_sources: number;
+      embedding_model: string | null;
+      elapsed_ms: number;
+    }>("rebuild_vector_index_cmd"),
+
   onFileDrop: (
     onEnter: () => void,
     onLeave: () => void,

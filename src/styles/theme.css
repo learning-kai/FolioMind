@@ -1268,6 +1268,40 @@ textarea:focus-visible {
   animation: viewFade 0.16s ease-out both;
 }
 
+@keyframes livePulse {
+  0%, 100% {
+    transform: scale(1);
+    opacity: 1;
+    box-shadow: 0 0 0 0 rgba(184, 59, 40, 0.45);
+  }
+  50% {
+    transform: scale(1.12);
+    opacity: 0.85;
+    box-shadow: 0 0 0 6px rgba(184, 59, 40, 0);
+  }
+}
+
+.live-dot-pulse {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--seal-red);
+  display: inline-block;
+  flex-shrink: 0;
+  animation: livePulse 1.6s ease-in-out infinite;
+}
+
+.wake-pulse-badge {
+  width: 44px;
+  height: 44px;
+  border-radius: 12px;
+  display: grid;
+  place-items: center;
+  background: var(--seal-red-soft);
+  border: 1px solid rgba(184, 59, 40, 0.25);
+  animation: livePulse 1.8s ease-in-out infinite;
+}
+
 /* Keyboard Shortcut Chip */
 .kbd-chip {
   display: inline-flex;
@@ -1562,6 +1596,22 @@ textarea:focus-visible {
 .ai-search-card {
   border-color: var(--seal-red);
   background: linear-gradient(180deg, var(--seal-red-soft) 0%, var(--bg-card) 58%);
+}
+
+/* Search Keyword & Pinyin Real-Time Highlight */
+mark.search-hl {
+  background: rgba(217, 152, 48, 0.28);
+  color: inherit;
+  border-radius: 3px;
+  padding: 0 1.5px;
+  font-weight: 600;
+  box-decoration-break: clone;
+  -webkit-box-decoration-break: clone;
+}
+
+[data-theme="midnight"] mark.search-hl {
+  background: rgba(235, 179, 77, 0.28);
+  color: #fce7b2;
 }
 
 .ai-search-header {

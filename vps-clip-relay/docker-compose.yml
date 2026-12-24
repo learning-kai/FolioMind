@@ -1,0 +1,18 @@
+services:
+  foliomind-clip-relay:
+    build: .
+    container_name: foliomind-clip-relay
+    restart: unless-stopped
+    ports:
+      # Public ingress: ONLY bound to loopback for Caddy reverse proxy
+      - "127.0.0.1:8765:8765"
+      # Private sync API: ONLY bound to your VPS Tailscale IP
+      - "${TAILSCALE_IP:?Set TAILSCALE_IP in .env}:8766:8766"
+    environment:
+      - CLIP_DATA_DIR=/data
+      - CLIP_INBOX_TOKEN=${CLIP_INBOX_TOKEN:?Set CLIP_INBOX_TOKEN in .env}
+      - CLIP_SYNC_TOKEN=${CLIP_SYNC_TOKEN:-}
+      - CLIP_DOWNLOAD_IMAGES=true
+      - CLIP_MAX_IMAGES=20
+    volumes:
+      - ./data:/data

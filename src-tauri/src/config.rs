@@ -2,9 +2,18 @@ use crate::models::AppConfig;
 use anyhow::{Context, Result};
 use reqwest::Client;
 use std::fs;
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{OnceLock, RwLock};
 use std::time::Duration;
+
+static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+
+fn config_cache() -> &'static RwLock<Option<AppConfig>> {
+    static CACHE: OnceLock<RwLock<Option<AppConfig>>> = OnceLock::new();
+    CACHE.get_or_init(|| RwLock::new(None))
+}
 
 /// Process-wide shared HTTP client with connection pooling and TCP keep-alive.
 /// Eliminates repeated rustls root-cert initialization and TLS handshakes per call.
@@ -17,6 +26,48 @@ pub fn shared_http_client() -> &'static Client {
             .build()
             .unwrap_or_else(|_| Client::new())
     })
+}
+
+/// Crash-safe, concurrency-safe atomic file write for Windows & POSIX.
+/// Uses a unique PID+sequence temp filename to prevent concurrent `.tmp` collisions,
+/// and retries transient Windows `PermissionDenied` rename locks (Defender / sync clients).
+pub fn atomic_write_bytes(path: &Path, data: &[u8]) -> Result<()> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)
+            .with_context(|| format!("create parent dir for {}", path.display()))?;
+    }
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let pid = std::process::id();
+    let fname = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("file");
+    let tmp = path.with_file_name(format!(".{fname}.{pid}.{seq}.tmp"));
+
+    if let Err(e) = fs::write(&tmp, data) {
+        let _ = fs::remove_file(&tmp);
+        return Err(e).with_context(|| format!("write temp file {}", tmp.display()));
+    }
+
+    let mut last_err = None;
+    for attempt in 0..6u32 {
+        match fs::rename(&tmp, path) {
+            Ok(()) => return Ok(()),
+            Err(e) if matches!(e.kind(), ErrorKind::PermissionDenied | ErrorKind::AlreadyExists) => {
+                last_err = Some(e);
+                std::thread::sleep(Duration::from_millis(15 * (1u64 << attempt.min(4))));
+            }
+            Err(e) => {
+                let _ = fs::remove_file(&tmp);
+                return Err(e).with_context(|| format!("replace {}", path.display()));
+            }
+        }
+    }
+    let _ = fs::remove_file(&tmp);
+    Err(last_err
+        .map(anyhow::Error::from)
+        .unwrap_or_else(|| anyhow::anyhow!("atomic rename failed")))
+    .with_context(|| format!("replace {} after retries", path.display()))
 }
 
 pub const DEFAULT_RULES_TEMPLATE: &str = r#"# Personal Profile, Archiving Rules & AI Permanent Memory
@@ -80,17 +131,29 @@ pub fn markdown_log_path(cfg: &AppConfig) -> PathBuf {
 }
 
 pub fn load_config() -> AppConfig {
-    let path = config_path();
-    if path.exists() {
-        if let Ok(raw) = fs::read_to_string(&path) {
-            let clean = raw.trim_start_matches('\u{feff}');
-            if let Ok(cfg) = serde_json::from_str::<AppConfig>(clean) {
-                return cfg;
-            }
+    if let Ok(guard) = config_cache().read() {
+        if let Some(ref cached) = *guard {
+            return cached.clone();
         }
     }
-    let cfg = AppConfig::default();
-    let _ = save_config(&cfg);
+    let path = config_path();
+    let cfg = if path.exists() {
+        fs::read_to_string(&path)
+            .ok()
+            .and_then(|raw| serde_json::from_str::<AppConfig>(raw.trim_start_matches('\u{feff}')).ok())
+            .unwrap_or_else(|| {
+                let d = AppConfig::default();
+                let _ = save_config(&d);
+                d
+            })
+    } else {
+        let d = AppConfig::default();
+        let _ = save_config(&d);
+        d
+    };
+    if let Ok(mut guard) = config_cache().write() {
+        *guard = Some(cfg.clone());
+    }
     cfg
 }
 
@@ -98,20 +161,18 @@ pub fn save_config(cfg: &AppConfig) -> Result<()> {
     let dir = app_data_dir();
     fs::create_dir_all(&dir).context("create FolioMind config directory")?;
     let path = config_path();
-    let tmp = path.with_extension("json.tmp");
     let body = serde_json::to_string_pretty(cfg)?;
-    fs::write(&tmp, body).context("write temp config")?;
-    fs::rename(&tmp, &path).context("replace config.json")?;
+    atomic_write_bytes(&path, body.as_bytes()).context("replace config.json")?;
+    if let Ok(mut guard) = config_cache().write() {
+        *guard = Some(cfg.clone());
+    }
     Ok(())
 }
 
 pub fn ensure_rules_file(cfg: &AppConfig) -> PathBuf {
     let rp = rules_path(cfg);
     if !rp.exists() {
-        if let Some(parent) = rp.parent() {
-            let _ = fs::create_dir_all(parent);
-        }
-        let _ = fs::write(&rp, DEFAULT_RULES_TEMPLATE);
+        let _ = atomic_write_bytes(&rp, DEFAULT_RULES_TEMPLATE.as_bytes());
     }
     rp
 }
@@ -123,12 +184,7 @@ pub fn read_rules_text(cfg: &AppConfig) -> String {
 
 pub fn write_rules_text(cfg: &AppConfig, content: &str) -> Result<()> {
     let rp = rules_path(cfg);
-    if let Some(parent) = rp.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    let tmp = rp.with_extension("md.tmp");
-    fs::write(&tmp, content)?;
-    fs::rename(&tmp, &rp)?;
+    atomic_write_bytes(&rp, content.as_bytes())?;
     Ok(())
 }
 
@@ -143,5 +199,39 @@ pub fn ensure_base_dirs(cfg: &AppConfig) {
         "05_服务器与API历史工程",
     ] {
         let _ = fs::create_dir_all(Path::new(&cfg.projects_root).join(sub));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+    use std::thread;
+
+    #[test]
+    fn atomic_write_survives_concurrent_writers() {
+        let dir = std::env::temp_dir().join(format!("foliomind_atomic_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let target = Arc::new(dir.join("state.json"));
+
+        let mut handles = Vec::new();
+        for t in 0..8 {
+            let p = Arc::clone(&target);
+            handles.push(thread::spawn(move || {
+                for i in 0..15 {
+                    let payload = format!(r#"{{"thread":{t},"iter":{i}}}"#);
+                    atomic_write_bytes(&p, payload.as_bytes()).unwrap();
+                }
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+        let final_raw = fs::read_to_string(&*target).unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(&final_raw).unwrap();
+        assert!(parsed.get("thread").is_some());
+        assert!(parsed.get("iter").is_some());
+        let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -3,6 +3,7 @@ use crate::config;
 use crate::dedup::{file_sha256, norm_path_key, GlobalDedupIndex};
 use crate::dna;
 use crate::extractor::{self, ExtractedItem};
+use crate::file_intel;
 use crate::models::{AppConfig, KnowledgeEntry, MoveRecord, PillarStats, PlanDecision, UndoResult};
 use crate::ollama;
 use crate::win_utils;
@@ -857,11 +858,56 @@ pub fn dispatch_into_inbox(cfg: &AppConfig, paths: &[String]) -> Result<(usize, 
             "本地 AI 引擎将在数秒内开始深度分类",
         );
     }
+    invalidate_pillar_stats_cache();
     Ok((moved, copied))
 }
 
+struct CachedPillarStats {
+    built_at: std::time::Instant,
+    key: String,
+    university_files: usize,
+    daily_files: usize,
+    project_repos: usize,
+    total_batches: usize,
+}
+
+fn pillar_stats_cache() -> &'static std::sync::RwLock<Option<CachedPillarStats>> {
+    static CACHE: std::sync::OnceLock<std::sync::RwLock<Option<CachedPillarStats>>> =
+        std::sync::OnceLock::new();
+    CACHE.get_or_init(|| std::sync::RwLock::new(None))
+}
+
+pub fn invalidate_pillar_stats_cache() {
+    if let Ok(mut g) = pillar_stats_cache().write() {
+        *g = None;
+    }
+}
+
 pub fn compute_pillar_stats(cfg: &AppConfig) -> PillarStats {
+    const STATS_TTL: std::time::Duration = std::time::Duration::from_secs(15);
     let inbox_pending = list_pending_inbox_paths(cfg).len();
+    let ai_indexed_items = file_intel::knowledge_count();
+    let cache_key = format!(
+        "{}|{}|{}|{}",
+        cfg.sync_root, cfg.university_subdir, cfg.daily_subdir, cfg.projects_root
+    );
+
+    if let Ok(g) = pillar_stats_cache().read() {
+        if let Some(ref c) = *g {
+            if c.key == cache_key && c.built_at.elapsed() < STATS_TTL {
+                return PillarStats {
+                    inbox_pending,
+                    sync_files: c.university_files + c.daily_files,
+                    university_files: c.university_files,
+                    daily_files: c.daily_files,
+                    project_repos: c.project_repos,
+                    ai_indexed_items,
+                    total_batches: c.total_batches,
+                };
+            }
+        }
+    }
+
     let sync_root = Path::new(&cfg.sync_root);
     let uni_root = sync_root.join(&cfg.university_subdir);
     let daily_root = sync_root.join(&cfg.daily_subdir);
@@ -913,11 +959,17 @@ pub fn compute_pillar_stats(cfg: &AppConfig) -> PillarStats {
         .map(|r| r.batch_id.as_str())
         .collect::<std::collections::HashSet<_>>()
         .len();
-    let ai_indexed_items = fs::read_to_string(config::knowledge_index_path())
-        .ok()
-        .and_then(|s| serde_json::from_str::<HashMap<String, KnowledgeEntry>>(&s).ok())
-        .map(|m| m.len())
-        .unwrap_or(0);
+
+    if let Ok(mut g) = pillar_stats_cache().write() {
+        *g = Some(CachedPillarStats {
+            built_at: std::time::Instant::now(),
+            key: cache_key,
+            university_files,
+            daily_files,
+            project_repos,
+            total_batches,
+        });
+    }
 
     PillarStats {
         inbox_pending,

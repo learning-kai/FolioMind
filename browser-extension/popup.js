@@ -136,6 +136,7 @@ function safeDomain(url) {
 const OFFLINE_QUEUE_KEY = "offlineClipQueue";
 const EXT_SIG_KEY = "lastLoadedExtSig";
 let pendingRemoteSig = "";
+let pendingRemoteVer = "";
 
 async function getOfflineQueue() {
   try {
@@ -219,16 +220,39 @@ async function checkBridgeHealth() {
       if (!curSig && remoteSig) {
         await chrome.storage.local.set({ [EXT_SIG_KEY]: remoteSig });
       }
-      const isOutdated =
-        (remoteVer && localVer && remoteVer !== localVer) ||
-        (remoteSig && curSig && remoteSig !== curSig);
+      const verMismatch = Boolean(remoteVer && localVer && remoteVer !== localVer);
+      const isOutdated = verMismatch || (remoteSig && curSig && remoteSig !== curSig);
       if (isOutdated && updateBanner) {
         pendingRemoteSig = remoteSig;
+        pendingRemoteVer = remoteVer;
         const titleEl = $("updateBannerTitle");
+        const descEl = $("updateBannerDesc");
+        const reloadBtn = $("reloadExtBtn");
+        const openPageBtn = $("openExtPageBtn");
         if (titleEl) {
-          titleEl.textContent = remoteVer && remoteVer !== localVer
-            ? `发现新版插件 v${remoteVer}（当前 v${localVer}）`
-            : `检测到插件代码已更新（v${localVer}）`;
+          titleEl.textContent = verMismatch
+            ? `有新版插件 v${remoteVer} 可用（当前 v${localVer}）`
+            : `插件有新优化（v${localVer}）`;
+        }
+        if (verMismatch) {
+          if (descEl) {
+            descEl.textContent =
+              "浏览器限制插件自行升级版本号：点下方按钮直达扩展页，点一下「重新加载」按钮即可完成升级（无需卸载重装）。";
+          }
+          if (reloadBtn) reloadBtn.classList.add("hidden");
+          if (openPageBtn) {
+            openPageBtn.classList.remove("hidden");
+            openPageBtn.textContent = "去扩展页点「重新加载」→";
+          }
+        } else {
+          if (descEl) {
+            descEl.textContent = "检测到插件脚本已更新，点下方按钮立即刷新生效。";
+          }
+          if (reloadBtn) {
+            reloadBtn.classList.remove("hidden");
+            reloadBtn.textContent = "一键刷新生效";
+          }
+          if (openPageBtn) openPageBtn.classList.add("hidden");
         }
         updateBanner.classList.remove("hidden");
       } else if (updateBanner) {
@@ -264,9 +288,7 @@ function updateClipButtonState() {
   const isHttp = currentTab && /^https?:\/\//i.test(currentTab.url || "");
   btn.disabled = !isHttp || isClipping;
   if (isClipping) {
-    label.textContent = bridgeOnline
-      ? ($("useAiToggle").checked ? "正在 AI 提炼并写入网页智库..." : "正在快速写入网页智库...")
-      : "正在离线暂存...";
+    label.textContent = bridgeOnline ? "正在投递到后台队列..." : "正在离线暂存...";
   } else if (!bridgeOnline) {
     label.textContent = "离线暂存本页（桌面端启动后自动同步）";
   } else if (existingRecord) {
@@ -394,28 +416,43 @@ async function handleClipCurrent() {
   }
 
   try {
-    const res = await fetch(`${BRIDGE_BASE}/api/web/clip`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(payload),
+    // Delegate to the persistent background service worker so closing the popup immediately
+    // after clicking never cancels the clip request.
+    const data = await chrome.runtime.sendMessage({
+      type: "CLIP_IN_BACKGROUND",
+      payload,
     });
-    const data = await res.json();
-    if (!res.ok || !data.ok) {
-      throw new Error(data.error || `HTTP ${res.status}`);
+    if (!data || !data.ok) {
+      throw new Error((data && data.error) || "提交到桌面端失败");
     }
-    const item = data.item;
+    if (data.offline) {
+      $("resultCat").textContent = `离线暂存 · 待同步 ${data.queueLen ?? 1} 篇`;
+      $("resultSummary").textContent = "桌面端连接中断，已安全暂存在浏览器本地，下次启动 FolioMind 后自动补传并识别。";
+      $("resultTags").innerHTML = "";
+      $("resultCard").classList.remove("hidden");
+      refreshOfflineQueueBadge();
+      return;
+    }
+    const item = data.item || {};
     existingRecord = item;
     vaultCache = null; // Invalidate local search cache so newly clipped page shows up immediately
     $("dupDate").textContent = (item.updated_at || "刚刚").slice(0, 10);
     $("duplicateBanner").classList.remove("hidden");
 
-    const metaParts = [item.site_type || "网页", item.category || "未分类"];
-    if (item.pricing_model) metaParts.push(item.pricing_model);
-    $("resultCat").textContent = metaParts.join(" · ");
-    const summaryParts = [];
-    if (item.site_positioning) summaryParts.push(`【全站定位】${item.site_positioning}`);
-    if (item.summary) summaryParts.push(item.summary);
-    $("resultSummary").textContent = summaryParts.join(" ") || "已成功保存到本地网页智库。";
+    if (data.queued) {
+      $("resultCat").textContent = useAi ? "已秒存 · 后台 AI 提炼队列中" : "已快速写入网页智库";
+      $("resultSummary").textContent = useAi
+        ? "已写入占位卡片并加入桌面端后台 AI 提炼队列，现在可直接关闭弹窗或切走标签页，提炼完成后卡片会自动更新。"
+        : "已快速写入本地网页智库，现在可直接关闭弹窗。";
+    } else {
+      const metaParts = [item.site_type || "网页", item.category || "未分类"];
+      if (item.pricing_model) metaParts.push(item.pricing_model);
+      $("resultCat").textContent = metaParts.join(" · ");
+      const summaryParts = [];
+      if (item.site_positioning) summaryParts.push(`【全站定位】${item.site_positioning}`);
+      if (item.summary) summaryParts.push(item.summary);
+      $("resultSummary").textContent = summaryParts.join(" ") || "已成功保存到本地网页智库。";
+    }
     const tagsEl = $("resultTags");
     tagsEl.innerHTML = "";
     (item.tags || []).slice(0, 6).forEach((t) => {
@@ -473,7 +510,7 @@ function renderVaultItems(entries, query) {
     : entries.map((e) => e.item);
 
   if (matched.length === 0) {
-    container.innerHTML = q
+    container.innerHTML = query.trim()
       ? '<div class="empty-tip">没有找到匹配的网页收藏，换个关键词试试</div>'
       : '<div class="empty-tip">网页智库还是空的，去「收藏本页」存入第一篇网页吧</div>';
     return;
@@ -685,14 +722,39 @@ document.addEventListener("DOMContentLoaded", async () => {
 
   $("statusPill").addEventListener("click", checkBridgeHealth);
   $("retryBtn").addEventListener("click", initPopupParallel);
+  const openExtensionsPage = () => {
+    const isEdge = /Edg\//i.test(navigator.userAgent || "");
+    const scheme = isEdge ? "edge" : "chrome";
+    const extId = chrome.runtime.id;
+    chrome.tabs.create({ url: `${scheme}://extensions/?id=${extId}` });
+  };
+
   const reloadBtn = $("reloadExtBtn");
   if (reloadBtn) {
     reloadBtn.addEventListener("click", async () => {
-      if (pendingRemoteSig) {
-        await chrome.storage.local.set({ [EXT_SIG_KEY]: pendingRemoteSig });
+      reloadBtn.disabled = true;
+      reloadBtn.textContent = "正在重载...";
+      try {
+        await chrome.runtime.sendMessage({
+          type: "RELOAD_EXTENSION",
+          remoteSig: pendingRemoteSig,
+          remoteVer: pendingRemoteVer,
+        });
+      } catch (_) {
+        if (pendingRemoteSig) {
+          await chrome.storage.local.set({ [EXT_SIG_KEY]: pendingRemoteSig });
+        }
+        try {
+          chrome.runtime.reload();
+        } catch (__) {
+          openExtensionsPage();
+        }
       }
-      chrome.runtime.reload();
     });
+  }
+  const openExtPageBtn = $("openExtPageBtn");
+  if (openExtPageBtn) {
+    openExtPageBtn.addEventListener("click", openExtensionsPage);
   }
   $("clipBtn").addEventListener("click", handleClipCurrent);
   $("openAppBtn").addEventListener("click", () => {

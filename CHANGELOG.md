@@ -2,6 +2,19 @@
 
 All notable changes to **FolioMind (智匣)** are documented in this file.
 
+## 1.4.1 - 2026-12-24
+
+### Features
+- **「问智库」跨库 AI 问答** (`ask_vault_cmd`, `CommandPalette.tsx`): Retrieves Top-5 local files and Top-5 saved websites, then synthesizes a cited answer via local Ollama.
+- **Pinyin / Fuzzy / Paragraph-Level Search** (`pinyin_match.rs`, `fast_index.rs`, `vector_index.rs`, `fuzzy.ts`, `HighlightText.tsx`): Full-pinyin, initials, 1-swap typos, and homophone correction (e.g. `bzzx` → B站视频下载器, `保销` → 报销), CJK bigram fuzzy matching, passage-level pinpoint hits, and inline query highlighting.
+- **Fast Inverted Index** (`fast_index.rs`): Zero-copy multi-channel inverted index for sub-millisecond retrieval across 10,000+ files.
+- **Mobile Clip Relay** (`vps-clip-relay/`, `remote_clip_*` config): Docker Compose + Caddy relay for iOS Shortcuts / Android share-sheet clipping, pulled periodically into the local Web Vault.
+- **Zero-WebView Tray Standby** (`tauri.conf.json` `create: false`, `lib.rs`): Main window is created on demand; `--minimized` boot skips WebView2 pre-creation, and native close destroys the WebView while the Rust tray daemon stays alive.
+
+### Fixes
+- Fixed borrow conflict in `vector_index.rs` and `FileSearchHit` field migration errors in `lib.rs`.
+- Fixed pinyin subsequence typo matching and fuzzy lexical multi-term weighting; 22/22 unit tests passing.
+
 ## 1.3.0 - 2026-12-23
 
 ### Features

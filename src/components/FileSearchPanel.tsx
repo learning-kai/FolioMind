@@ -22,6 +22,7 @@ import type {
   VaultIndexResult,
 } from "../types";
 import { api } from "../lib/api";
+import { HighlightText } from "./HighlightText";
 
 interface FileSearchPanelProps {
   config: AppConfig;
@@ -60,6 +61,28 @@ export const FileSearchPanel: React.FC<FileSearchPanelProps> = ({
   const [inspectingPath, setInspectingPath] = useState<string | null>(null);
   const [indexing, setIndexing] = useState(false);
   const [lastIndexRes, setLastIndexRes] = useState<VaultIndexResult | null>(null);
+
+  // Recent Search History (persisted locally for 1-click repeat queries)
+  const [recentSearches, setRecentSearches] = useState<string[]>(() => {
+    try {
+      const raw = localStorage.getItem("foliomind_recent_searches");
+      const parsed = raw ? JSON.parse(raw) : [];
+      return Array.isArray(parsed) ? parsed.filter((s) => typeof s === "string").slice(0, 6) : [];
+    } catch {
+      return [];
+    }
+  });
+  const rememberSearch = (term: string) => {
+    const clean = term.trim();
+    if (clean.length < 2 || QUICK_FILTERS.includes(clean)) return;
+    setRecentSearches((prev) => {
+      const next = [clean, ...prev.filter((x) => x !== clean)].slice(0, 6);
+      try {
+        localStorage.setItem("foliomind_recent_searches", JSON.stringify(next));
+      } catch {}
+      return next;
+    });
+  };
 
   // Folder DNA Drawer state
   const [dnaDrawer, setDnaDrawer] = useState<FolderDnaReport | null>(null);
@@ -108,6 +131,9 @@ export const FileSearchPanel: React.FC<FileSearchPanelProps> = ({
       });
       if (seq !== reqSeqRef.current) return;
       setResult(res);
+      if (q.trim() && (aiSemantic || res.hits.length > 0)) {
+        rememberSearch(q);
+      }
       if (aiSemantic && res.ai_note) {
         onNotify(res.ai_note, "warn");
       }
@@ -125,10 +151,25 @@ export const FileSearchPanel: React.FC<FileSearchPanelProps> = ({
     }
   };
 
-  // Auto-focus search bar on mount
+  // Auto-focus search bar on mount, respond to global `/` shortcut, and close DNA drawer on Esc
   useEffect(() => {
     searchInputRef.current?.focus();
-  }, []);
+    const onFocusSearch = () => {
+      searchInputRef.current?.focus();
+      searchInputRef.current?.select();
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape" && dnaDrawer) {
+        setDnaDrawer(null);
+      }
+    };
+    window.addEventListener("foliomind:focus-search", onFocusSearch);
+    window.addEventListener("keydown", onKeyDown);
+    return () => {
+      window.removeEventListener("foliomind:focus-search", onFocusSearch);
+      window.removeEventListener("keydown", onKeyDown);
+    };
+  }, [dnaDrawer]);
 
   // Debounced live fast search when query or scope changes (tuned for 30s RAM snapshot speed)
   useEffect(() => {
@@ -347,6 +388,37 @@ export const FileSearchPanel: React.FC<FileSearchPanelProps> = ({
               >
                 仅看未建简述
               </button>
+              {recentSearches.length > 0 && (
+                <>
+                  <span className="web-filter-label" style={{ marginLeft: 8 }}>
+                    最近
+                  </span>
+                  {recentSearches.map((kw) => (
+                    <button
+                      type="button"
+                      key={`recent-${kw}`}
+                      className={`filter-pill ${query === kw ? "active" : ""}`}
+                      onClick={() => setQuery(kw)}
+                    >
+                      {kw}
+                    </button>
+                  ))}
+                  <button
+                    type="button"
+                    className="btn btn-ghost btn-sm"
+                    style={{ padding: "2px 6px", fontSize: 11, opacity: 0.7 }}
+                    title="清空最近搜索历史"
+                    onClick={() => {
+                      setRecentSearches([]);
+                      try {
+                        localStorage.removeItem("foliomind_recent_searches");
+                      } catch {}
+                    }}
+                  >
+                    <X size={11} />
+                  </button>
+                </>
+              )}
             </div>
 
             <div style={{ display: "flex", alignItems: "center", gap: 14, flexWrap: "wrap" }}>
@@ -589,7 +661,7 @@ export const FileSearchPanel: React.FC<FileSearchPanelProps> = ({
                 <div className="web-item-header">
                   <div style={{ flex: 1, minWidth: 240 }}>
                     <div className="web-item-title-row">
-                      <h3 className="web-item-title">{hit.name}</h3>
+                      <h3 className="web-item-title"><HighlightText text={hit.name} query={query} /></h3>
                       <span className="pill pill-type">{hit.doc_type}</span>
                       {hit.matched_in.map((m) => (
                         <span key={m} className="pill pill-seal">
@@ -613,7 +685,7 @@ export const FileSearchPanel: React.FC<FileSearchPanelProps> = ({
                       title="点击透视该目录的完整 DNA 与同目录所有文件简述"
                     >
                       <FolderTree size={12} color="var(--cobalt)" style={{ flexShrink: 0 }} />
-                      <span>{hit.folder_dna}</span>
+                      <span><HighlightText text={hit.folder_dna} query={query} /></span>
                     </button>
 
                     <div className="web-item-meta font-mono">
@@ -621,7 +693,7 @@ export const FileSearchPanel: React.FC<FileSearchPanelProps> = ({
                       <span>·</span>
                       <span>修改于 {hit.modified_at}</span>
                       <span>·</span>
-                      <span style={{ wordBreak: "break-all" }}>{hit.path}</span>
+                      <span style={{ wordBreak: "break-all" }}><HighlightText text={hit.path} query={query} /></span>
                     </div>
                   </div>
 
@@ -673,7 +745,7 @@ export const FileSearchPanel: React.FC<FileSearchPanelProps> = ({
                 )}
 
                 {hit.brief ? (
-                  <p className="web-item-summary">{hit.brief}</p>
+                  <p className="web-item-summary"><HighlightText text={hit.brief} query={query} /></p>
                 ) : (
                   <p className="web-item-summary" style={{ color: "var(--ink-muted)", fontSize: 12.5 }}>
                     尚未生成内容简述，点击右上角「AI 识别简述」即可实时阅读文档正文并写入所在目录的{" "}
@@ -684,7 +756,7 @@ export const FileSearchPanel: React.FC<FileSearchPanelProps> = ({
                 {hit.key_points.length > 0 && (
                   <ul className="web-keypoints">
                     {hit.key_points.map((pt, idx) => (
-                      <li key={idx}>{pt}</li>
+                      <li key={idx}><HighlightText text={pt} query={query} /></li>
                     ))}
                   </ul>
                 )}

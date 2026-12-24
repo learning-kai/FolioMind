@@ -2,7 +2,7 @@
   "manifest_version": 3,
   "name": "FolioMind 智匣 · 网页智库助手",
   "short_name": "FolioMind 智匣",
-  "version": "1.4.0",
+  "version": "1.4.3",
   "description": "一键收藏当前网页、选中片段或批量标签页到 FolioMind 本地 AI 网页智库，自动提炼摘要与标签并同步 Obsidian（Edge / Chrome 通用）",
   "icons": {
     "16": "icons/icon16.png",

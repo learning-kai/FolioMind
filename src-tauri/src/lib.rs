@@ -4,13 +4,16 @@ pub mod config;
 pub mod dedup;
 pub mod dna;
 pub mod extractor;
+pub mod fast_index;
 pub mod file_intel;
 pub mod mcp;
 pub mod mcp_server;
 pub mod models;
 pub mod ollama;
 pub mod organizer;
+pub mod pinyin_match;
 pub mod updater;
+pub mod vector_index;
 pub mod watcher;
 pub mod web_clipper;
 pub mod webdav_sync;
@@ -18,8 +21,8 @@ pub mod win_utils;
 
 use crate::models::{
     AppConfig, AtlasSyncResult, FileSearchResponse, FolderDnaReport, KnowledgeEntry, MoveRecord,
-    OllamaStatus, PillarStats, SavedWebsite, UndoResult, UpdateApplyResult, UpdateCheckResult,
-    VaultIndexResult, WatcherRuntimeStatus, WebDavSyncStatus,
+    OllamaStatus, PillarStats, SavedWebsite, UndoResult, UpdateApplyResult,
+    UpdateCheckResult, VaultIndexResult, WatcherRuntimeStatus, WebDavSyncStatus,
 };
 use crate::watcher::SharedState;
 use std::sync::Arc;
@@ -113,11 +116,10 @@ async fn trigger_organize_now(
     app: AppHandle,
     state: State<'_, Arc<SharedState>>,
 ) -> Result<Vec<MoveRecord>, String> {
-    if *state.busy.read().await {
+    let Some(_busy_guard) = state.inner().try_acquire_busy() else {
         return Err("当前正在执行整理任务，请稍候片刻".to_string());
-    }
+    };
     let cfg = state.config.read().await.clone();
-    *state.busy.write().await = true;
     let app_clone = app.clone();
     let res = organizer::process_inbox(&cfg, |msg| {
         let _ = app_clone.emit(
@@ -130,7 +132,8 @@ async fn trigger_organize_now(
         );
     })
     .await;
-    *state.busy.write().await = false;
+    drop(_busy_guard);
+    organizer::invalidate_pillar_stats_cache();
 
     match res {
         Ok(recs) => {
@@ -166,12 +169,15 @@ async fn undo_batch_cmd(
     state: State<'_, Arc<SharedState>>,
 ) -> Result<UndoResult, String> {
     let cfg = state.config.read().await.clone();
-    tokio::task::spawn_blocking(move || {
-        organizer::undo_batch(&cfg, batch_id.as_deref(), reason.as_deref())
+    let res = tokio::task::spawn_blocking(move || {
+        let r = organizer::undo_batch(&cfg, batch_id.as_deref(), reason.as_deref());
+        organizer::invalidate_pillar_stats_cache();
+        r
     })
     .await
     .map_err(|e| e.to_string())?
-    .map_err(|e| e.to_string())
+    .map_err(|e| e.to_string())?;
+    Ok(res)
 }
 
 #[tauri::command]
@@ -202,44 +208,69 @@ async fn sync_bookmarks_cmd(state: State<'_, Arc<SharedState>>) -> Result<usize,
 }
 
 #[tauri::command]
-fn reveal_path_cmd(path: String) -> Result<(), String> {
-    win_utils::reveal_in_explorer(&path).map_err(|e| e.to_string())
+async fn reveal_path_cmd(path: String) -> Result<(), String> {
+    tokio::task::spawn_blocking(move || win_utils::reveal_in_explorer(&path))
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
-fn open_path_cmd(path: String) -> Result<(), String> {
-    win_utils::open_with_default_app(&path).map_err(|e| e.to_string())
+async fn open_path_cmd(path: String) -> Result<(), String> {
+    tokio::task::spawn_blocking(move || win_utils::open_with_default_app(&path))
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
-fn set_autostart_cmd(enabled: bool) -> Result<bool, String> {
-    win_utils::set_autostart(enabled).map_err(|e| e.to_string())?;
-    Ok(win_utils::is_autostart_enabled())
+async fn set_autostart_cmd(enabled: bool) -> Result<bool, String> {
+    tokio::task::spawn_blocking(move || {
+        win_utils::set_autostart(enabled)?;
+        Ok::<bool, anyhow::Error>(win_utils::is_autostart_enabled())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+    .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
-fn install_sendto_cmd() -> Result<String, String> {
-    win_utils::install_sendto_shortcut().map_err(|e| e.to_string())
+async fn install_sendto_cmd() -> Result<String, String> {
+    tokio::task::spawn_blocking(win_utils::install_sendto_shortcut)
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
-fn list_mcp_servers_cmd() -> Result<Vec<mcp::McpServerConfig>, String> {
-    Ok(mcp::load_servers())
+async fn list_mcp_servers_cmd() -> Result<Vec<mcp::McpServerConfig>, String> {
+    tokio::task::spawn_blocking(mcp::load_servers)
+        .await
+        .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
-fn upsert_mcp_server_cmd(server: mcp::McpServerConfig) -> Result<Vec<mcp::McpServerConfig>, String> {
-    mcp::upsert_server(server).map_err(|e| e.to_string())
+async fn upsert_mcp_server_cmd(server: mcp::McpServerConfig) -> Result<Vec<mcp::McpServerConfig>, String> {
+    tokio::task::spawn_blocking(move || mcp::upsert_server(server))
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
-fn delete_mcp_server_cmd(server_id: String) -> Result<Vec<mcp::McpServerConfig>, String> {
-    mcp::delete_server(&server_id).map_err(|e| e.to_string())
+async fn delete_mcp_server_cmd(server_id: String) -> Result<Vec<mcp::McpServerConfig>, String> {
+    tokio::task::spawn_blocking(move || mcp::delete_server(&server_id))
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
-fn import_mcp_json_cmd(raw_json: String) -> Result<(usize, Vec<mcp::McpServerConfig>), String> {
-    mcp::import_from_json(&raw_json).map_err(|e| e.to_string())
+async fn import_mcp_json_cmd(raw_json: String) -> Result<(usize, Vec<mcp::McpServerConfig>), String> {
+    tokio::task::spawn_blocking(move || mcp::import_from_json(&raw_json))
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -540,6 +571,203 @@ async fn queue_clip_website_cmd(
                         "id": job_key_bg,
                         "title": norm,
                         "message": format!("后台收录失败（{}）：{}", norm, e)
+                    }),
+                );
+            }
+        }
+    });
+
+    Ok(job_key)
+}
+
+/// Non-blocking fire-and-forget browser extension clip: persists & emits an instant placeholder
+/// card in <50ms, then runs DOM + site-probe + local AI analysis inside the shared background
+/// semaphore queue so Edge/Chrome popup never blocks or gets killed on close.
+pub fn queue_browser_clip_in_background(
+    app: AppHandle,
+    cfg: models::AppConfig,
+    input: web_clipper::BrowserClipInput,
+) -> Result<models::SavedWebsite, String> {
+    let norm = web_clipper::normalize_url(&input.url).map_err(|e| e.to_string())?;
+    let mut placeholder = web_clipper::upsert_placeholder_website(&norm, &input.user_note)
+        .map_err(|e| e.to_string())?;
+    let trimmed_title = input.title.trim();
+    if !trimmed_title.is_empty() && placeholder.title != trimmed_title {
+        placeholder.title = trimmed_title.to_string();
+    }
+    let job_key = placeholder.id.clone();
+    let _ = app.emit("foliomind://web-clipped", placeholder.clone());
+
+    let already_queued = if let Ok(mut g) = web_active_jobs().write() {
+        if g.contains(&job_key) {
+            true
+        } else {
+            g.push(job_key.clone());
+            false
+        }
+    } else {
+        false
+    };
+    if already_queued {
+        return Ok(placeholder);
+    }
+    emit_web_jobs(&app);
+
+    let app_bg = app.clone();
+    let job_key_bg = job_key.clone();
+    let fallback_title = placeholder.title.clone();
+
+    tauri::async_runtime::spawn(async move {
+        let _permit = web_job_semaphore().acquire().await;
+        let res = web_clipper::clip_website_from_browser(&cfg, input).await;
+
+        if let Ok(mut g) = web_active_jobs().write() {
+            g.retain(|k| k != &job_key_bg);
+        }
+        emit_web_jobs(&app_bg);
+
+        match res {
+            Ok(saved) => {
+                let _ = app_bg.emit("foliomind://web-clipped", saved.clone());
+                let _ = app_bg.emit(
+                    "foliomind://web-job-done",
+                    serde_json::json!({
+                        "ok": true,
+                        "kind": "clip",
+                        "id": saved.id,
+                        "title": saved.title,
+                        "message": if saved.ai_analyzed {
+                            format!("后台已收录并识别：{}（{} · {}）", saved.title, saved.site_type, saved.category)
+                        } else {
+                            format!("后台已快速收录：{}", saved.title)
+                        }
+                    }),
+                );
+                let toast_title = saved.title.clone();
+                let toast_sub = format!("{} · {}", saved.category, saved.domain);
+                webdav_sync::trigger_background_sync(app_bg, cfg);
+                tokio::task::spawn_blocking(move || {
+                    win_utils::notify_toast(
+                        "🌐 已收藏到 FolioMind 网页智库",
+                        &toast_title,
+                        &toast_sub,
+                    );
+                });
+            }
+            Err(e) => {
+                let _ = app_bg.emit(
+                    "foliomind://web-job-done",
+                    serde_json::json!({
+                        "ok": false,
+                        "kind": "clip",
+                        "id": job_key_bg,
+                        "title": fallback_title,
+                        "message": format!("浏览器插件后台收录失败（{}）：{}", norm, e)
+                    }),
+                );
+            }
+        }
+    });
+
+    Ok(placeholder)
+}
+
+/// Non-blocking fire-and-forget mobile (iPhone Shortcuts via WebDAV inbox) clip:
+/// creates an instant placeholder card in <50ms, then runs full webpage/article extraction,
+/// whole-site AI analysis, and automatic Obsidian knowledge-note archiving in the background.
+pub fn queue_mobile_clip_in_background(
+    app: AppHandle,
+    cfg: models::AppConfig,
+    url: String,
+    title: String,
+    user_note: String,
+) -> Result<String, String> {
+    let norm = web_clipper::normalize_url(&url).map_err(|e| e.to_string())?;
+    let mut placeholder = web_clipper::upsert_placeholder_website(&norm, &user_note)
+        .map_err(|e| e.to_string())?;
+    let trimmed_title = title.trim();
+    if !trimmed_title.is_empty() && placeholder.title != trimmed_title {
+        placeholder.title = trimmed_title.to_string();
+    }
+    let job_key = placeholder.id.clone();
+    let _ = app.emit("foliomind://web-clipped", placeholder.clone());
+
+    let already_queued = if let Ok(mut g) = web_active_jobs().write() {
+        if g.contains(&job_key) {
+            true
+        } else {
+            g.push(job_key.clone());
+            false
+        }
+    } else {
+        false
+    };
+    if already_queued {
+        return Ok(job_key);
+    }
+    emit_web_jobs(&app);
+
+    let app_bg = app.clone();
+    let job_key_bg = job_key.clone();
+    let fallback_title = placeholder.title.clone();
+
+    tauri::async_runtime::spawn(async move {
+        let _permit = web_job_semaphore().acquire().await;
+        let app_stage = app_bg.clone();
+        let res = web_clipper::clip_and_save_website(&cfg, &norm, &user_note, move |stage| {
+            let _ = app_stage.emit(
+                "foliomind://event",
+                models::LiveEventPayload {
+                    kind: "stage".to_string(),
+                    message: format!("[iPhone 分享] {stage}"),
+                    timestamp: chrono::Local::now().format("%H:%M:%S").to_string(),
+                },
+            );
+        })
+        .await;
+
+        if let Ok(mut g) = web_active_jobs().write() {
+            g.retain(|k| k != &job_key_bg);
+        }
+        emit_web_jobs(&app_bg);
+
+        match res {
+            Ok(saved) => {
+                let _ = app_bg.emit("foliomind://web-clipped", saved.clone());
+                let _ = app_bg.emit(
+                    "foliomind://web-job-done",
+                    serde_json::json!({
+                        "ok": true,
+                        "kind": "clip",
+                        "id": saved.id,
+                        "title": saved.title,
+                        "message": if saved.ai_analyzed {
+                            format!("📱 已自动收录 iPhone 分享：{}（{} · {}）", saved.title, saved.site_type, saved.category)
+                        } else {
+                            format!("📱 已离线收录 iPhone 分享：{}", saved.title)
+                        }
+                    }),
+                );
+                let toast_title = saved.title.clone();
+                let toast_sub = format!("{} · {}", saved.category, saved.domain);
+                webdav_sync::trigger_background_sync(app_bg, cfg);
+                tokio::task::spawn_blocking(move || {
+                    win_utils::notify_toast(
+                        "📱 已自动收录来自 iPhone 的分享",
+                        &toast_title,
+                        &toast_sub,
+                    );
+                });
+            }
+            Err(e) => {
+                let _ = app_bg.emit(
+                    "foliomind://web-job-done",
+                    serde_json::json!({
+                        "ok": false,
+                        "kind": "clip",
+                        "id": job_key_bg,
+                        "title": fallback_title,
+                        "message": format!("iPhone 分享后台收录失败（{}）：{}", norm, e)
                     }),
                 );
             }
@@ -899,11 +1127,320 @@ async fn open_browser_extension_folder_cmd() -> Result<String, String> {
     Ok(dir_str)
 }
 
+
+
+static PENDING_OPEN_PALETTE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+#[tauri::command]
+fn consume_pending_open_palette_cmd() -> bool {
+    PENDING_OPEN_PALETTE.swap(false, std::sync::atomic::Ordering::SeqCst)
+}
+
+#[tauri::command]
+fn get_global_hotkey_cmd() -> String {
+    win_utils::active_global_hotkey().to_string()
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct VaultAnswerSource {
+    pub kind: String,
+    pub label: String,
+    pub title: String,
+    pub subtitle: String,
+    pub target: String,
+    pub badge: String,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct VaultAskResponse {
+    pub answer: String,
+    pub sources: Vec<VaultAnswerSource>,
+    pub model_used: String,
+    pub elapsed_ms: u64,
+}
+
+/// Local Cross-Vault AI Synthesis (「问智库」): retrieves Top-5 local files (Folder DNA + AI Briefs)
+/// and Top-5 saved websites, then synthesizes a cited answer via local Ollama (100% offline).
+#[tauri::command]
+async fn ask_vault_cmd(
+    question: String,
+    state: State<'_, Arc<SharedState>>,
+) -> Result<VaultAskResponse, String> {
+    let q = question.trim().to_string();
+    if q.is_empty() {
+        return Err("请输入要询问智库的问题".to_string());
+    }
+    let t0 = std::time::Instant::now();
+    let cfg = state.config.read().await.clone();
+
+    // 1. Fast local retrieval across both files and websites
+    let search_res = file_intel::smart_find_files_ex(
+        &cfg,
+        &q,
+        None,
+        true,
+        false,
+        false,
+        true,
+        6,
+        |_| {},
+    )
+    .await
+    .ok();
+
+    let mut sources: Vec<VaultAnswerSource> = Vec::new();
+    let mut context_blocks: Vec<String> = Vec::new();
+
+    if let Some(ref res) = search_res {
+        let inbox_prefix = cfg.inbox_dir.trim_end_matches(['\\', '/']);
+        for (i, hit) in res.hits.iter().take(5).enumerate() {
+            let label = format!("文档{}", i + 1);
+            let rel_path = hit
+                .path
+                .strip_prefix(inbox_prefix)
+                .unwrap_or(&hit.path)
+                .trim_start_matches(['\\', '/'])
+                .to_string();
+            let brief = if !hit.brief.trim().is_empty() {
+                hit.brief.trim().to_string()
+            } else {
+                hit.matched_in.join("、")
+            };
+            context_blocks.push(format!(
+                "[{}] 文件名：{} | 路径：{} | 摘要：{}",
+                label,
+                hit.name,
+                rel_path,
+                extractor::truncate_chars(&brief, 320)
+            ));
+            sources.push(VaultAnswerSource {
+                kind: "file".to_string(),
+                label,
+                title: hit.name.clone(),
+                subtitle: if !brief.is_empty() {
+                    extractor::truncate_chars(&brief, 110)
+                } else {
+                    rel_path.clone()
+                },
+                target: hit.path.clone(),
+                badge: if !hit.doc_type.is_empty() {
+                    hit.doc_type.clone()
+                } else {
+                    "本地文档".to_string()
+                },
+            });
+        }
+    }
+
+    // Collect matching websites (prefer search hits, supplement with broad in-memory token match)
+    let all_sites = web_clipper::load_websites_arc();
+    let mut picked_ids: Vec<String> = Vec::new();
+    let mut picked_sites: Vec<SavedWebsite> = Vec::new();
+
+    if let Some(ref res) = search_res {
+        for wh in &res.web_hits {
+            if picked_sites.len() >= 5 {
+                break;
+            }
+            if let Some(s) = all_sites.iter().find(|x| x.id == wh.id) {
+                if !picked_ids.contains(&s.id) {
+                    picked_ids.push(s.id.clone());
+                    picked_sites.push(s.clone());
+                }
+            }
+        }
+    }
+    if picked_sites.len() < 5 && !all_sites.is_empty() {
+        let tokens: Vec<String> = q
+            .to_lowercase()
+            .split(|c: char| c.is_whitespace() || matches!(c, '？' | '?' | '，' | ',' | '。' | '、' | '/' | '：' | ':'))
+            .filter(|s| s.chars().count() >= 2)
+            .map(|s| s.to_string())
+            .collect();
+        let mut scored: Vec<(usize, &SavedWebsite)> = all_sites
+            .iter()
+            .filter(|s| !picked_ids.contains(&s.id))
+            .map(|s| {
+                let hay = format!(
+                    "{} {} {} {} {} {} {}",
+                    s.title, s.category, s.site_type, s.site_positioning, s.summary, s.tags.join(" "), s.user_note
+                )
+                .to_lowercase();
+                let score = if tokens.is_empty() {
+                    1
+                } else {
+                    tokens.iter().filter(|t| hay.contains(t.as_str())).count()
+                };
+                (score, s)
+            })
+            .filter(|(sc, _)| *sc > 0)
+            .collect();
+        scored.sort_by(|a, b| b.0.cmp(&a.0));
+        for (_, s) in scored.into_iter().take(5 - picked_sites.len()) {
+            picked_ids.push(s.id.clone());
+            picked_sites.push(s.clone());
+        }
+        // If user asked a general overview question, fall back to latest 5 websites
+        if picked_sites.is_empty() && sources.is_empty() {
+            for s in all_sites.iter().take(5) {
+                picked_sites.push(s.clone());
+            }
+        }
+    }
+
+    for (i, s) in picked_sites.iter().enumerate() {
+        let label = format!("网页{}", i + 1);
+        let kp = s.key_points.join("；");
+        context_blocks.push(format!(
+            "[{}] 标题：{} | 分类：{} ({}) | 摘要：{} | 要点：{} | 备注：{}",
+            label,
+            s.title,
+            s.category,
+            s.site_type,
+            extractor::truncate_chars(&s.summary, 280),
+            extractor::truncate_chars(&kp, 240),
+            extractor::truncate_chars(&s.user_note, 120)
+        ));
+        sources.push(VaultAnswerSource {
+            kind: "web".to_string(),
+            label,
+            title: s.title.clone(),
+            subtitle: extractor::truncate_chars(
+                if !s.summary.is_empty() { &s.summary } else { &s.domain },
+                110,
+            ),
+            target: if !s.final_url.is_empty() { s.final_url.clone() } else { s.url.clone() },
+            badge: if !s.category.is_empty() { s.category.clone() } else { "网页智库".to_string() },
+        });
+    }
+
+    if sources.is_empty() {
+        return Ok(VaultAskResponse {
+            answer: "智库中暂未检索到与该问题相关的本地文档或网页收藏。你可以换个关键词，或先收藏几篇相关资料再提问。"
+                .to_string(),
+            sources,
+            model_used: String::new(),
+            elapsed_ms: t0.elapsed().as_millis() as u64,
+        });
+    }
+
+    // 2. Call local Ollama to synthesize a grounded, cited answer
+    let client = config::shared_http_client();
+    let endpoint = format!("{}/api/chat", cfg.ollama_url.trim_end_matches('/'));
+    let system_prompt = "你是 FolioMind（智匣）的本地个人知识库问答助手。\
+请严格基于下方提供的【智库检索资料】回答用户问题，用清晰、高信息密度的中文输出（可直接分点总结或对比）。\
+要求：\
+1. 凡引用某条资料的内容，在句末用 [文档1] 或 [网页1] 标明出处；\
+2. 严禁编造资料中未提及的事实；若资料不足以回答某部分，直说缺少对应记录即可；\
+3. 不要寒暄废话，直接给结论与要点。";
+    let user_prompt = format!(
+        "用户问题：{}\n\n【智库检索资料】\n{}",
+        q,
+        context_blocks.join("\n")
+    );
+
+    let mut models_to_try = vec![cfg.brain_model.clone()];
+    if !cfg.fallback_model.trim().is_empty() && cfg.fallback_model != cfg.brain_model {
+        models_to_try.push(cfg.fallback_model.clone());
+    }
+
+    let mut last_err = String::new();
+    for model in models_to_try {
+        let payload = serde_json::json!({
+            "model": model,
+            "stream": false,
+            "options": { "temperature": 0.2, "num_ctx": 4096 },
+            "messages": [
+                { "role": "system", "content": system_prompt },
+                { "role": "user", "content": user_prompt }
+            ]
+        });
+        match client
+            .post(&endpoint)
+            .timeout(std::time::Duration::from_secs(45))
+            .json(&payload)
+            .send()
+            .await
+        {
+            Ok(resp) if resp.status().is_success() => {
+                if let Ok(body) = resp.json::<serde_json::Value>().await {
+                    let content = body
+                        .pointer("/message/content")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .trim()
+                        .to_string();
+                    if !content.is_empty() {
+                        return Ok(VaultAskResponse {
+                            answer: content,
+                            sources,
+                            model_used: model,
+                            elapsed_ms: t0.elapsed().as_millis() as u64,
+                        });
+                    }
+                }
+                last_err = "本地模型返回了空内容".to_string();
+            }
+            Ok(resp) => {
+                last_err = format!("Ollama 返回 HTTP {}", resp.status().as_u16());
+            }
+            Err(e) => {
+                last_err = format!("无法连接本地 Ollama：{e}");
+            }
+        }
+    }
+
+    Err(format!("本地 AI 汇总失败（{last_err}），请确认 Ollama 正在运行"))
+}
+
+/// Evicts all reconstructible in-memory caches and trims Windows working-set pages
+/// so FolioMind sits at ~2–6 MB RAM while idling in the system tray.
+#[tauri::command]
+async fn search_paragraphs_cmd(
+    query: String,
+    limit: Option<usize>,
+    state: State<'_, Arc<SharedState>>,
+) -> Result<vector_index::ParagraphSearchResponse, String> {
+    let cfg = state.config.read().await.clone();
+    vector_index::search_paragraphs(&cfg, &query, limit.unwrap_or(8))
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn rebuild_vector_index_cmd(
+    state: State<'_, Arc<SharedState>>,
+) -> Result<vector_index::VectorIndexStats, String> {
+    let cfg = state.config.read().await.clone();
+    vector_index::rebuild_incremental_index(&cfg)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+pub fn evict_all_idle_caches_and_trim() {
+    file_intel::evict_idle_caches();
+    web_clipper::evict_idle_caches();
+    webdav_sync::evict_idle_caches();
+    vector_index::evict_idle_caches();
+    organizer::invalidate_pillar_stats_cache();
+    let _ = win_utils::trim_process_memory();
+}
+
 fn show_main_window(app: &AppHandle) {
     if let Some(win) = app.get_webview_window("main") {
         let _ = win.unminimize();
         let _ = win.show();
         let _ = win.set_focus();
+        return;
+    }
+    // Zero-WebView Tray Standby: recreate the main WebView2 window on demand (~180ms)
+    if let Some(win_cfg) = app.config().app.windows.first() {
+        if let Ok(win) = tauri::WebviewWindowBuilder::from_config(app, win_cfg)
+            .and_then(|b| b.build())
+        {
+            let _ = win.show();
+            let _ = win.set_focus();
+        }
     }
 }
 
@@ -914,18 +1451,11 @@ pub fn run(start_minimized: bool) {
     let shared = Arc::new(SharedState::new(initial_cfg));
 
     let shared_for_setup = shared.clone();
-    let shared_for_close = shared.clone();
 
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .manage(shared)
         .setup(move |app| {
-            // Hide main window immediately when launched with --minimized (autostart tray mode)
-            if start_minimized {
-                if let Some(win) = app.get_webview_window("main") {
-                    let _ = win.hide();
-                }
-            }
 
             // Build native Windows System Tray menu
             let item_open = MenuItem::with_id(app, "open", "打开 FolioMind 智匣", true, None::<&str>)?;
@@ -961,13 +1491,13 @@ pub fn run(start_minimized: bool) {
                         "scan" => {
                             let app_h = app.clone();
                             tauri::async_runtime::spawn(async move {
-                                if *st.busy.read().await {
+                                let Some(_busy_guard) = st.try_acquire_busy() else {
                                     return;
-                                }
+                                };
                                 let cfg = st.config.read().await.clone();
-                                *st.busy.write().await = true;
                                 let _ = organizer::process_inbox(&cfg, |_| {}).await;
-                                *st.busy.write().await = false;
+                                drop(_busy_guard);
+                                organizer::invalidate_pillar_stats_cache();
                                 let _ = app_h.emit(
                                     "foliomind://event",
                                     models::LiveEventPayload {
@@ -1043,30 +1573,65 @@ pub fn run(start_minimized: bool) {
             // Start the local Edge/Chrome Web Vault extension HTTP bridge (127.0.0.1:41937)
             browser_bridge::spawn_bridge_server(app.handle().clone(), shared_for_setup.clone());
 
-            // Auto-pull and merge Web Vault from WebDAV on startup (non-blocking)
+
+            // Auto-pull Web Vault + iPhone WebDAV inbox on startup and every 90s (non-blocking)
             {
                 let app_sync = app.handle().clone();
                 let st_sync = shared_for_setup.clone();
                 tauri::async_runtime::spawn(async move {
                     tokio::time::sleep(std::time::Duration::from_secs(2)).await;
-                    let cfg = st_sync.config.read().await.clone();
-                    webdav_sync::trigger_background_sync(app_sync, cfg);
+                    loop {
+                        let cfg = st_sync.config.read().await.clone();
+                        if cfg.webdav_enabled
+                            && cfg.webdav_auto_sync
+                            && webdav_sync::is_webdav_configured(&cfg)
+                        {
+                            let _ = webdav_sync::sync_web_vault(&cfg, Some(&app_sync)).await;
+                        }
+                        tokio::time::sleep(std::time::Duration::from_secs(90)).await;
+                    }
                 });
             }
 
             // Start the unified 5-in-1 Tokio background watcher daemon
             watcher::spawn_background_daemon(app.handle().clone(), shared_for_setup);
+
+            // Register native Windows global hotkey (Alt+Space, fallback Ctrl+Shift+Space)
+            // to wake FolioMind from anywhere and open the Command Palette immediately
+            {
+                let app_hotkey = app.handle().clone();
+                let _bound = win_utils::spawn_global_hotkey_listener(move || {
+                    PENDING_OPEN_PALETTE.store(true, std::sync::atomic::Ordering::SeqCst);
+                    let h = app_hotkey.clone();
+                    let _ = app_hotkey.run_on_main_thread(move || {
+                        show_main_window(&h);
+                        let _ = h.emit("foliomind://open-palette", ());
+                    });
+                });
+            }
+
+            // Zero-WebView Tray Standby: tauri.conf.json sets `create: false` on "main" so WebView2
+            // is NEVER spawned on --minimized boot (0 msedgewebview2.exe from ms 0), and only created
+            // on demand after tray + browser_bridge + watcher are already up.
+            if start_minimized {
+                tauri::async_runtime::spawn(async {
+                    tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+                    evict_all_idle_caches_and_trim();
+                });
+            } else {
+                show_main_window(app.handle());
+            }
             Ok(())
         })
-        .on_window_event(move |window, event| {
-            if let WindowEvent::CloseRequested { api, .. } = event {
-                let minimize = tauri::async_runtime::block_on(async {
-                    shared_for_close.config.read().await.minimize_to_tray
+        .on_window_event(|window, event| {
+            // Let native WM_CLOSE tear down "main" + all WebView2 COM child processes cleanly
+            // (avoiding prevent_close() + synchronous window.destroy() re-entrancy deadlock on Windows).
+            // RunEvent::ExitRequested keeps the Rust tray daemon alive when minimize_to_tray is enabled.
+            if matches!(event, WindowEvent::Destroyed) && window.label() == "main" {
+                tauri::async_runtime::spawn(async {
+                    tokio::time::sleep(std::time::Duration::from_millis(600)).await;
+                    evict_all_idle_caches_and_trim();
                 });
-                if minimize {
-                    api.prevent_close();
-                    let _ = window.hide();
-                }
             }
         })
         .invoke_handler(tauri::generate_handler![
@@ -1120,7 +1685,21 @@ pub fn run(start_minimized: bool) {
             get_webdav_sync_status_cmd,
             test_webdav_connection_cmd,
             sync_web_vault_now_cmd,
+            consume_pending_open_palette_cmd,
+            get_global_hotkey_cmd,
+            ask_vault_cmd,
+            search_paragraphs_cmd,
+            rebuild_vector_index_cmd,
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running FolioMind");
+        .build(tauri::generate_context!())
+        .expect("error while building FolioMind")
+        .run(|_app, event| {
+            if let tauri::RunEvent::ExitRequested { api, code, .. } = event {
+                // Keep tray daemon alive when the last WebView2 window is destroyed for standby;
+                // explicit `app.exit(0)` passes `Some(0)` and exits cleanly.
+                if code.is_none() && config::load_config().minimize_to_tray {
+                    api.prevent_exit();
+                }
+            }
+        });
 }

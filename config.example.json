@@ -24,5 +24,10 @@
   "minimize_to_tray": true,
   "confidence_threshold": 0.60,
   "critic_threshold": 0.85,
-  "theme": "archival"
+  "theme": "archival",
+  "remote_clip_enabled": false,
+  "remote_clip_url": "",
+  "remote_clip_token": "",
+  "remote_clip_poll_secs": 60,
+  "remote_clip_use_ai": true
 }

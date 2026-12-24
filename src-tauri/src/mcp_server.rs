@@ -283,9 +283,8 @@ pub fn register_into_client(client_id: &str) -> Result<String> {
             }),
         );
 
-    let tmp = path.with_extension("json.tmp");
-    fs::write(&tmp, serde_json::to_string_pretty(&root)? + "\n")?;
-    fs::rename(&tmp, &path)?;
+    let body = serde_json::to_string_pretty(&root)? + "\n";
+    config::atomic_write_bytes(&path, body.as_bytes())?;
     Ok(target.config_path)
 }
 
@@ -380,11 +379,7 @@ async fn dispatch_tool_call(name: &str, args: &Value) -> Result<String> {
                 .take(limit)
                 .collect();
 
-            let ki_count = fs::read_to_string(config::knowledge_index_path())
-                .ok()
-                .and_then(|s| serde_json::from_str::<HashMap<String, KnowledgeEntry>>(&s).ok())
-                .map(|m| m.len())
-                .unwrap_or(0);
+            let ki_count = file_intel::knowledge_count();
 
             Ok(serde_json::to_string_pretty(&json!({
                 "query": q,
