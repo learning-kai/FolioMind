@@ -412,56 +412,42 @@ async fn analyze_document_with_ollama(
         }
     );
 
-    let client = config::shared_http_client();
-    let endpoint = format!("{}/api/chat", cfg.ollama_url.trim_end_matches('/'));
-
-    let mut models = vec![cfg.brain_model.clone()];
-    if !cfg.fallback_model.trim().is_empty() && cfg.fallback_model != cfg.brain_model {
-        models.push(cfg.fallback_model.clone());
+    let messages = vec![
+        json!({ "role": "system", "content": system_prompt }),
+        json!({ "role": "user", "content": user_prompt }),
+    ];
+    let mut models = if crate::ollama::is_openai_provider(cfg) {
+        vec![cfg.openai_model.clone()]
+    } else {
+        let mut m = vec![cfg.brain_model.clone()];
+        if !cfg.fallback_model.trim().is_empty() && cfg.fallback_model != cfg.brain_model {
+            m.push(cfg.fallback_model.clone());
+        }
+        m
+    };
+    if models.is_empty() {
+        models.push(cfg.brain_model.clone());
     }
 
-    let mut last_err = anyhow::anyhow!("Ollama 未返回有效结果");
+    let mut last_err = anyhow::anyhow!("AI 未返回有效结果");
     for model in models {
-        let payload = json!({
-            "model": model,
-            "messages": [
-                { "role": "system", "content": system_prompt },
-                { "role": "user", "content": user_prompt }
-            ],
-            "stream": false,
-            "think": false,
-            "format": "json",
-            "keep_alive": "2m",
-            "options": {
-                "temperature": 0.12,
-                "num_ctx": cfg.num_ctx.min(8192)
-            }
-        });
-        match client
-            .post(&endpoint)
-            .json(&payload)
-            .send()
-            .await
+        match crate::ollama::chat_complete(
+            cfg,
+            &model,
+            false,
+            messages.clone(),
+            true,
+            cfg.num_ctx.min(8192),
+            0.12,
+            json!("2m"),
+        )
+        .await
         {
-            Ok(resp) if resp.status().is_success() => {
-                if let Ok(v) = resp.json::<Value>().await {
-                    let content = v
-                        .get("message")
-                        .and_then(|m| m.get("content"))
-                        .and_then(|c| c.as_str())
-                        .unwrap_or("");
-                    match parse_json_robust::<DocBriefAi>(content) {
-                        Ok(parsed) => return Ok((parsed, model)),
-                        Err(e) => last_err = e,
-                    }
-                }
-            }
-            Ok(resp) => {
-                last_err = anyhow::anyhow!("Ollama ({model}) HTTP {}", resp.status());
-            }
-            Err(e) => {
-                last_err = anyhow::anyhow!("Ollama ({model}) 请求失败：{e}");
-            }
+            Ok((content, used_model)) => match parse_json_robust::<DocBriefAi>(&content) {
+                Ok(parsed) => return Ok((parsed, used_model)),
+                Err(e) => last_err = e,
+            },
+            Err(e) => last_err = e,
         }
     }
     Err(last_err)
@@ -1249,65 +1235,42 @@ async fn call_ollama_json<T: serde::de::DeserializeOwned>(
     cfg: &AppConfig,
     system_prompt: &str,
     user_prompt: &str,
-    timeout_secs: u64,
+    _timeout_secs: u64,
     max_ctx: usize,
 ) -> Result<(T, String)> {
-    let client = config::shared_http_client();
-    let endpoint = format!("{}/api/chat", cfg.ollama_url.trim_end_matches('/'));
-
-    let mut models = vec![cfg.brain_model.clone()];
-    if !cfg.fallback_model.trim().is_empty() && cfg.fallback_model != cfg.brain_model {
-        models.push(cfg.fallback_model.clone());
-    }
-
-    let deadline = (timeout_secs > 0).then(|| Instant::now() + Duration::from_secs(timeout_secs));
-    let mut last_err = anyhow::anyhow!("Ollama 未返回有效 JSON");
-    for model in models {
-        let payload = json!({
-            "model": model,
-            "messages": [
-                { "role": "system", "content": system_prompt },
-                { "role": "user", "content": user_prompt }
-            ],
-            "stream": false,
-            "think": false,
-            "format": "json",
-            "keep_alive": "10m",
-            "options": {
-                "temperature": 0.1,
-                "num_ctx": cfg.num_ctx.min(max_ctx as u32)
-            }
-        });
-        let mut req = client.post(&endpoint).json(&payload);
-        if let Some(dl) = deadline {
-            let remaining = dl.saturating_duration_since(Instant::now());
-            if remaining.as_millis() < 800 {
-                last_err = anyhow::anyhow!("本地 AI 响应超时（已超过 {timeout_secs}s，自动回退本地检索）");
-                break;
-            }
-            req = req.timeout(remaining);
+    let messages = vec![
+        json!({ "role": "system", "content": system_prompt }),
+        json!({ "role": "user", "content": user_prompt }),
+    ];
+    let models = if crate::ollama::is_openai_provider(cfg) {
+        vec![cfg.openai_model.clone()]
+    } else {
+        let mut m = vec![cfg.brain_model.clone()];
+        if !cfg.fallback_model.trim().is_empty() && cfg.fallback_model != cfg.brain_model {
+            m.push(cfg.fallback_model.clone());
         }
-        match req.send().await
+        m
+    };
+
+    let mut last_err = anyhow::anyhow!("AI 未返回有效 JSON");
+    for model in models {
+        match crate::ollama::chat_complete(
+            cfg,
+            &model,
+            false,
+            messages.clone(),
+            true,
+            cfg.num_ctx.min(max_ctx as u32),
+            0.1,
+            json!("10m"),
+        )
+        .await
         {
-            Ok(resp) if resp.status().is_success() => {
-                if let Ok(v) = resp.json::<Value>().await {
-                    let content = v
-                        .get("message")
-                        .and_then(|m| m.get("content"))
-                        .and_then(|c| c.as_str())
-                        .unwrap_or("");
-                    match parse_json_robust::<T>(content) {
-                        Ok(parsed) => return Ok((parsed, model)),
-                        Err(e) => last_err = e,
-                    }
-                }
-            }
-            Ok(resp) => {
-                last_err = anyhow::anyhow!("Ollama ({model}) HTTP {}", resp.status());
-            }
-            Err(e) => {
-                last_err = anyhow::anyhow!("Ollama ({model}) 请求失败：{e}");
-            }
+            Ok((content, used_model)) => match parse_json_robust::<T>(&content) {
+                Ok(parsed) => return Ok((parsed, used_model)),
+                Err(e) => last_err = e,
+            },
+            Err(e) => last_err = e,
         }
     }
     Err(last_err)

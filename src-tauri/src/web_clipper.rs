@@ -1346,13 +1346,19 @@ async fn analyze_webpage_with_ollama(
         (sys, usr)
     };
 
-    let client = config::shared_http_client();
-    let endpoint = format!("{}/api/chat", cfg.ollama_url.trim_end_matches('/'));
-
-    let mut models_to_try = vec![cfg.brain_model.clone()];
-    if !cfg.fallback_model.trim().is_empty() && cfg.fallback_model != cfg.brain_model {
-        models_to_try.push(cfg.fallback_model.clone());
-    }
+    let messages = vec![
+        json!({ "role": "system", "content": system_prompt }),
+        json!({ "role": "user", "content": user_prompt }),
+    ];
+    let models_to_try = if crate::ollama::is_openai_provider(cfg) {
+        vec![cfg.openai_model.clone()]
+    } else {
+        let mut m = vec![cfg.brain_model.clone()];
+        if !cfg.fallback_model.trim().is_empty() && cfg.fallback_model != cfg.brain_model {
+            m.push(cfg.fallback_model.clone());
+        }
+        m
+    };
 
     // Dynamically size num_ctx to prompt length (4096 / 6144 / 8192) to cut VRAM ~40-60% and speed up inference
     let prompt_chars = user_prompt.chars().count();
@@ -1365,49 +1371,26 @@ async fn analyze_webpage_with_ollama(
     };
     let effective_ctx = cfg.num_ctx.min(desired_ctx).max(2048);
 
-    let mut last_err = anyhow::anyhow!("Ollama 未返回结果");
+    let mut last_err = anyhow::anyhow!("AI 未返回结果");
     for model in models_to_try {
-        let payload = json!({
-            "model": model,
-            "messages": [
-                { "role": "system", "content": system_prompt },
-                { "role": "user", "content": user_prompt }
-            ],
-            "stream": false,
-            "think": false,
-            "format": "json",
-            "keep_alive": "10m",
-            "options": {
-                "temperature": 0.15,
-                "num_ctx": effective_ctx
-            }
-        });
-
-        match client
-            .post(&endpoint)
-            .json(&payload)
-            .send()
-            .await
+        match crate::ollama::chat_complete(
+            cfg,
+            &model,
+            false,
+            messages.clone(),
+            true,
+            effective_ctx,
+            0.15,
+            json!("10m"),
+        )
+        .await
         {
-            Ok(resp) if resp.status().is_success() => {
-                if let Ok(v) = resp.json::<Value>().await {
-                    let content = v
-                        .get("message")
-                        .and_then(|m| m.get("content"))
-                        .and_then(|c| c.as_str())
-                        .unwrap_or("");
-                    match parse_json_robust::<WebAiAnalysis>(content) {
-                        Ok(parsed) => return Ok((parsed, model)),
-                        Err(e) => last_err = e,
-                    }
-                }
-            }
-            Ok(resp) => {
-                let code = resp.status();
-                last_err = anyhow::anyhow!("Ollama ({model}) HTTP {code}");
-            }
+            Ok((content, used_model)) => match parse_json_robust::<WebAiAnalysis>(&content) {
+                Ok(parsed) => return Ok((parsed, used_model)),
+                Err(e) => last_err = e,
+            },
             Err(e) => {
-                last_err = anyhow::anyhow!("Ollama ({model}) 请求失败：{e}");
+                last_err = e;
             }
         }
     }

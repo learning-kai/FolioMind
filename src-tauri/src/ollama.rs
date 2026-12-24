@@ -5,6 +5,113 @@ use chrono::Local;
 use serde_json::{json, Value};
 use std::time::Duration;
 
+pub fn is_openai_provider(cfg: &AppConfig) -> bool {
+    cfg.ai_provider.trim().eq_ignore_ascii_case("openai")
+}
+
+fn openai_endpoint(base_url: &str, suffix: &str) -> String {
+    let b = base_url.trim().trim_end_matches('/');
+    if b.ends_with(suffix) {
+        b.to_string()
+    } else {
+        format!("{b}{suffix}")
+    }
+}
+
+pub async fn check_ai_status(cfg: &AppConfig) -> OllamaStatus {
+    if is_openai_provider(cfg) {
+        let base = cfg.openai_base_url.trim();
+        if base.is_empty() {
+            return OllamaStatus {
+                reachable: false,
+                url: String::new(),
+                models: vec![],
+                error: Some("未填写 OpenAI 兼容接口 Base URL".to_string()),
+            };
+        }
+        let models_url = openai_endpoint(base, "/models");
+        let client = crate::config::shared_http_client();
+        let mut req = client.get(&models_url).timeout(Duration::from_secs(8));
+        if !cfg.openai_api_key.trim().is_empty() {
+            req = req.bearer_auth(cfg.openai_api_key.trim());
+        }
+        match req.send().await {
+            Ok(resp) if resp.status().is_success() => {
+                let models = resp
+                    .json::<Value>()
+                    .await
+                    .ok()
+                    .and_then(|v| {
+                        v.get("data").and_then(|d| d.as_array()).map(|arr| {
+                            arr.iter()
+                                .filter_map(|it| it.get("id").and_then(|n| n.as_str()).map(String::from))
+                                .take(80)
+                                .collect::<Vec<_>>()
+                        })
+                    })
+                    .unwrap_or_default();
+                return OllamaStatus {
+                    reachable: true,
+                    url: base.to_string(),
+                    models,
+                    error: None,
+                };
+            }
+            Ok(resp) if resp.status().as_u16() == 404 || resp.status().as_u16() == 405 => {
+                // Some OpenAI-compatible gateways omit /models; verify via a minimal chat ping
+                let ping_msg = vec![json!({"role": "user", "content": "ping"})];
+                match openai_chat_request(
+                    base,
+                    cfg.openai_api_key.trim(),
+                    cfg.openai_model.trim(),
+                    ping_msg,
+                    false,
+                    0.0,
+                    Some(4),
+                )
+                .await
+                {
+                    Ok(_) => {
+                        return OllamaStatus {
+                            reachable: true,
+                            url: base.to_string(),
+                            models: vec![cfg.openai_model.trim().to_string()],
+                            error: None,
+                        };
+                    }
+                    Err(e) => {
+                        return OllamaStatus {
+                            reachable: false,
+                            url: base.to_string(),
+                            models: vec![],
+                            error: Some(e.to_string()),
+                        };
+                    }
+                }
+            }
+            Ok(resp) => {
+                let code = resp.status();
+                let body = resp.text().await.unwrap_or_default();
+                return OllamaStatus {
+                    reachable: false,
+                    url: base.to_string(),
+                    models: vec![],
+                    error: Some(format!("HTTP {code}: {}", truncate_chars(&body, 140))),
+                };
+            }
+            Err(e) => {
+                return OllamaStatus {
+                    reachable: false,
+                    url: base.to_string(),
+                    models: vec![],
+                    error: Some(e.to_string()),
+                };
+            }
+        }
+    }
+    check_status(&cfg.ollama_url).await
+}
+
 pub async fn check_status(ollama_url: &str) -> OllamaStatus {
     let url = format!("{}/api/tags", ollama_url.trim_end_matches('/'));
     let client = crate::config::shared_http_client();
@@ -47,6 +154,161 @@ pub async fn check_status(ollama_url: &str) -> OllamaStatus {
             error: Some(e.to_string()),
         },
     }
+}
+
+fn convert_messages_for_openai(messages: Vec<Value>) -> Vec<Value> {
+    messages
+        .into_iter()
+        .map(|mut msg| {
+            if let Some(obj) = msg.as_object_mut() {
+                if let Some(imgs) = obj.remove("images").and_then(|v| v.as_array().cloned()) {
+                    if !imgs.is_empty() {
+                        let text = obj
+                            .get("content")
+                            .and_then(|c| c.as_str())
+                            .unwrap_or("")
+                            .to_string();
+                        let mut parts = vec![json!({"type": "text", "text": text})];
+                        for img in imgs {
+                            if let Some(b64) = img.as_str() {
+                                let url = if b64.starts_with("data:") {
+                                    b64.to_string()
+                                } else {
+                                    format!("data:image/jpeg;base64,{b64}")
+                                };
+                                parts.push(json!({
+                                    "type": "image_url",
+                                    "image_url": { "url": url }
+                                }));
+                            }
+                        }
+                        obj.insert("content".to_string(), Value::Array(parts));
+                    }
+                }
+            }
+            msg
+        })
+        .collect()
+}
+
+async fn openai_chat_request(
+    base_url: &str,
+    api_key: &str,
+    model: &str,
+    messages: Vec<Value>,
+    fmt_json: bool,
+    temperature: f64,
+    max_tokens: Option<u32>,
+) -> Result<String> {
+    let base = base_url.trim();
+    if base.is_empty() {
+        anyhow::bail!("OpenAI 兼容接口 Base URL 不能为空");
+    }
+    let mdl = model.trim();
+    if mdl.is_empty() {
+        anyhow::bail!("OpenAI 兼容接口模型名称不能为空");
+    }
+    let url = openai_endpoint(base, "/chat/completions");
+    let oai_msgs = convert_messages_for_openai(messages);
+    let client = crate::config::shared_http_client();
+
+    let build_payload = |use_json_fmt: bool| {
+        let mut p = json!({
+            "model": mdl,
+            "messages": oai_msgs,
+            "stream": false,
+            "temperature": temperature
+        });
+        if use_json_fmt {
+            p["response_format"] = json!({ "type": "json_object" });
+        }
+        if let Some(mt) = max_tokens {
+            p["max_tokens"] = json!(mt);
+        }
+        p
+    };
+
+    let mut req = client.post(&url).json(&build_payload(fmt_json));
+    if !api_key.is_empty() {
+        req = req.bearer_auth(api_key);
+    }
+    let mut resp = req
+        .send()
+        .await
+        .with_context(|| format!("OpenAI 兼容接口请求失败 ({mdl})"))?;
+
+    // Some OpenAI-compatible gateways/models reject response_format=json_object with HTTP 400
+    if fmt_json && resp.status().as_u16() == 400 {
+        let mut retry_req = client.post(&url).json(&build_payload(false));
+        if !api_key.is_empty() {
+            retry_req = retry_req.bearer_auth(api_key);
+        }
+        if let Ok(r2) = retry_req.send().await {
+            resp = r2;
+        }
+    }
+
+    if !resp.status().is_success() {
+        let code = resp.status();
+        let body = resp.text().await.unwrap_or_default();
+        anyhow::bail!("OpenAI 兼容接口 HTTP {code}: {}", truncate_chars(&body, 240));
+    }
+    let data: Value = resp.json().await.context("parse OpenAI-compatible JSON body")?;
+    let content = data
+        .get("choices")
+        .and_then(|c| c.as_array())
+        .and_then(|arr| arr.first())
+        .and_then(|first| first.get("message"))
+        .and_then(|m| m.get("content"))
+        .and_then(|c| c.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    Ok(content)
+}
+
+/// Unified LLM chat completion entrypoint: routes automatically to either
+/// local Ollama or a configured OpenAI-compatible API endpoint.
+pub async fn chat_complete(
+    cfg: &AppConfig,
+    ollama_model: &str,
+    vision: bool,
+    messages: Vec<Value>,
+    fmt_json: bool,
+    num_ctx: u32,
+    temperature: f64,
+    keep_alive: Value,
+) -> Result<(String, String)> {
+    if is_openai_provider(cfg) {
+        let model = if vision && !cfg.openai_vision_model.trim().is_empty() {
+            cfg.openai_vision_model.trim().to_string()
+        } else {
+            cfg.openai_model.trim().to_string()
+        };
+        let content = openai_chat_request(
+            &cfg.openai_base_url,
+            cfg.openai_api_key.trim(),
+            &model,
+            messages,
+            fmt_json,
+            temperature,
+            None,
+        )
+        .await?;
+        return Ok((content, format!("openai:{model}")));
+    }
+    let content = chat_request(
+        &cfg.ollama_url,
+        ollama_model,
+        messages,
+        fmt_json,
+        num_ctx,
+        temperature,
+        keep_alive,
+        0,
+    )
+    .await?;
+    Ok((content, ollama_model.to_string()))
 }
 
 async fn chat_request(
@@ -137,19 +399,19 @@ pub async fn transcribe_vision(
         "content": prompt,
         "images": images_b64
     });
-    match chat_request(
-        &cfg.ollama_url,
+    match chat_complete(
+        cfg,
         &cfg.vision_model,
+        true,
         vec![msg],
         false,
         8192,
         0.1,
         json!(0),
-        90,
     )
     .await
     {
-        Ok(txt) => truncate_chars(&txt, 1600),
+        Ok((txt, _)) => truncate_chars(&txt, 1600),
         Err(e) => format!("（视觉转写失败: {e}）"),
     }
 }
@@ -167,15 +429,15 @@ pub async fn classify_screenshot(
         "content": prompt,
         "images": [image_b64]
     });
-    let raw = chat_request(
-        &cfg.ollama_url,
+    let (raw, _) = chat_complete(
+        cfg,
         &cfg.vision_model,
+        true,
         vec![msg],
         true,
         4096,
         0.1,
         json!(0),
-        90,
     )
     .await?;
     let val: Value = parse_json_robust(&raw)?;
@@ -283,36 +545,44 @@ pub async fn plan_batch_chief_of_staff(
         json!({"role": "user", "content": user_content}),
     ];
 
-    let mut used_model = cfg.brain_model.clone();
-    let mut plan: OllamaPlanResponse = match chat_request(
-        &cfg.ollama_url,
+    let mut used_model = if is_openai_provider(cfg) {
+        format!("openai:{}", cfg.openai_model.trim())
+    } else {
+        cfg.brain_model.clone()
+    };
+    let mut plan: OllamaPlanResponse = match chat_complete(
+        cfg,
         &cfg.brain_model,
+        false,
         messages.clone(),
         true,
         cfg.num_ctx,
         0.15,
         json!("10m"),
-        240,
     )
     .await
-    .and_then(|raw| parse_json_robust(&raw))
+    .and_then(|(raw, mdl)| {
+        used_model = mdl;
+        parse_json_robust(&raw)
+    })
     {
         Ok(p) => p,
-        Err(_) => {
-            used_model = cfg.fallback_model.clone();
-            let raw = chat_request(
-                &cfg.ollama_url,
+        Err(_) if !is_openai_provider(cfg) => {
+            let (raw, mdl) = chat_complete(
+                cfg,
                 &cfg.fallback_model,
+                false,
                 messages.clone(),
                 true,
                 cfg.num_ctx,
                 0.15,
                 json!("5m"),
-                150,
             )
             .await?;
+            used_model = mdl;
             parse_json_robust(&raw)?
         }
+        Err(e) => return Err(e),
     };
 
     // Stage 3: Warm Structured Self-Critic when creating new folder or confidence < threshold
@@ -338,15 +608,16 @@ pub async fn plan_batch_chief_of_staff(
         audit_msgs.push(json!({"role": "assistant", "content": serde_json::to_string(&plan)?}));
         audit_msgs.push(json!({"role": "user", "content": critic_prompt}));
 
-        if let Ok(raw) = chat_request(
-            &cfg.ollama_url,
-            &used_model,
+        let audit_ollama_model = used_model.strip_prefix("openai:").unwrap_or(&used_model);
+        if let Ok((raw, _)) = chat_complete(
+            cfg,
+            audit_ollama_model,
+            false,
             audit_msgs,
             true,
             cfg.num_ctx,
             0.1,
             json!("10m"),
-            180,
         )
         .await
         {

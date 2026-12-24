@@ -181,12 +181,31 @@ async fn undo_batch_cmd(
 }
 
 #[tauri::command]
-async fn check_ollama_cmd(ollama_url: Option<String>, state: State<'_, Arc<SharedState>>) -> Result<OllamaStatus, String> {
-    let url = match ollama_url {
-        Some(u) if !u.trim().is_empty() => u,
-        _ => state.config.read().await.ollama_url.clone(),
-    };
-    Ok(ollama::check_status(&url).await)
+async fn check_ollama_cmd(
+    ollama_url: Option<String>,
+    ai_provider: Option<String>,
+    openai_base_url: Option<String>,
+    openai_api_key: Option<String>,
+    openai_model: Option<String>,
+    state: State<'_, Arc<SharedState>>,
+) -> Result<OllamaStatus, String> {
+    let mut cfg = state.config.read().await.clone();
+    if let Some(u) = ollama_url.filter(|s| !s.trim().is_empty()) {
+        cfg.ollama_url = u;
+    }
+    if let Some(p) = ai_provider.filter(|s| !s.trim().is_empty()) {
+        cfg.ai_provider = p;
+    }
+    if let Some(b) = openai_base_url.filter(|s| !s.trim().is_empty()) {
+        cfg.openai_base_url = b;
+    }
+    if let Some(k) = openai_api_key {
+        cfg.openai_api_key = k;
+    }
+    if let Some(m) = openai_model.filter(|s| !s.trim().is_empty()) {
+        cfg.openai_model = m;
+    }
+    Ok(ollama::check_ai_status(&cfg).await)
 }
 
 #[tauri::command]
@@ -1324,10 +1343,8 @@ async fn ask_vault_cmd(
         });
     }
 
-    // 2. Call local Ollama to synthesize a grounded, cited answer
-    let client = config::shared_http_client();
-    let endpoint = format!("{}/api/chat", cfg.ollama_url.trim_end_matches('/'));
-    let system_prompt = "你是 FolioMind（智匣）的本地个人知识库问答助手。\
+    // 2. Call active AI provider (Ollama or OpenAI-compatible API) to synthesize a grounded, cited answer
+    let system_prompt = "你是 FolioMind（智匣）的个人知识库问答助手。\
 请严格基于下方提供的【智库检索资料】回答用户问题，用清晰、高信息密度的中文输出（可直接分点总结或对比）。\
 要求：\
 1. 凡引用某条资料的内容，在句末用 [文档1] 或 [网页1] 标明出处；\
@@ -1338,58 +1355,53 @@ async fn ask_vault_cmd(
         q,
         context_blocks.join("\n")
     );
+    let messages = vec![
+        serde_json::json!({ "role": "system", "content": system_prompt }),
+        serde_json::json!({ "role": "user", "content": user_prompt }),
+    ];
 
-    let mut models_to_try = vec![cfg.brain_model.clone()];
-    if !cfg.fallback_model.trim().is_empty() && cfg.fallback_model != cfg.brain_model {
-        models_to_try.push(cfg.fallback_model.clone());
-    }
+    let models_to_try = if ollama::is_openai_provider(&cfg) {
+        vec![cfg.openai_model.clone()]
+    } else {
+        let mut m = vec![cfg.brain_model.clone()];
+        if !cfg.fallback_model.trim().is_empty() && cfg.fallback_model != cfg.brain_model {
+            m.push(cfg.fallback_model.clone());
+        }
+        m
+    };
 
     let mut last_err = String::new();
     for model in models_to_try {
-        let payload = serde_json::json!({
-            "model": model,
-            "stream": false,
-            "options": { "temperature": 0.2, "num_ctx": 4096 },
-            "messages": [
-                { "role": "system", "content": system_prompt },
-                { "role": "user", "content": user_prompt }
-            ]
-        });
-        match client
-            .post(&endpoint)
-            .json(&payload)
-            .send()
-            .await
+        match ollama::chat_complete(
+            &cfg,
+            &model,
+            false,
+            messages.clone(),
+            false,
+            4096,
+            0.2,
+            serde_json::json!("10m"),
+        )
+        .await
         {
-            Ok(resp) if resp.status().is_success() => {
-                if let Ok(body) = resp.json::<serde_json::Value>().await {
-                    let content = body
-                        .pointer("/message/content")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("")
-                        .trim()
-                        .to_string();
-                    if !content.is_empty() {
-                        return Ok(VaultAskResponse {
-                            answer: content,
-                            sources,
-                            model_used: model,
-                            elapsed_ms: t0.elapsed().as_millis() as u64,
-                        });
-                    }
-                }
-                last_err = "本地模型返回了空内容".to_string();
+            Ok((content, used_model)) if !content.trim().is_empty() => {
+                return Ok(VaultAskResponse {
+                    answer: content.trim().to_string(),
+                    sources,
+                    model_used: used_model,
+                    elapsed_ms: t0.elapsed().as_millis() as u64,
+                });
             }
-            Ok(resp) => {
-                last_err = format!("Ollama 返回 HTTP {}", resp.status().as_u16());
+            Ok(_) => {
+                last_err = "模型返回了空内容".to_string();
             }
             Err(e) => {
-                last_err = format!("无法连接本地 Ollama：{e}");
+                last_err = e.to_string();
             }
         }
     }
 
-    Err(format!("本地 AI 汇总失败（{last_err}），请确认 Ollama 正在运行"))
+    Err(format!("AI 汇总失败（{last_err}），请检查模型服务配置"))
 }
 
 /// Evicts all reconstructible in-memory caches and trims Windows working-set pages

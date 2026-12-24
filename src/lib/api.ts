@@ -44,8 +44,22 @@ export const api = {
       batchId: batchId ?? null,
       reason: reason ?? null,
     }),
-  checkOllama: (ollamaUrl?: string) =>
-    invoke<OllamaStatus>("check_ollama_cmd", { ollamaUrl: ollamaUrl ?? null }),
+  checkOllama: (
+    ollamaUrl?: string,
+    opts?: {
+      aiProvider?: string;
+      openaiBaseUrl?: string;
+      openaiApiKey?: string;
+      openaiModel?: string;
+    }
+  ) =>
+    invoke<OllamaStatus>("check_ollama_cmd", {
+      ollamaUrl: ollamaUrl ?? null,
+      aiProvider: opts?.aiProvider ?? null,
+      openaiBaseUrl: opts?.openaiBaseUrl ?? null,
+      openaiApiKey: opts?.openaiApiKey ?? null,
+      openaiModel: opts?.openaiModel ?? null,
+    }),
   syncAtlas: () => invoke<AtlasSyncResult>("sync_atlas_cmd"),
   syncBookmarks: () => invoke<number>("sync_bookmarks_cmd"),
   revealPath: (path: string) => invoke<void>("reveal_path_cmd", { path }),

@@ -56,10 +56,16 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
     setDraft(config);
   }, [config]);
 
-  const probeOllama = async (url?: string) => {
+  const probeOllama = async (override?: Partial<AppConfig>) => {
+    const target = { ...draft, ...override };
     setChecking(true);
     try {
-      const res = await api.checkOllama(url ?? draft.ollama_url);
+      const res = await api.checkOllama(target.ollama_url, {
+        aiProvider: target.ai_provider || "ollama",
+        openaiBaseUrl: target.openai_base_url,
+        openaiApiKey: target.openai_api_key,
+        openaiModel: target.openai_model,
+      });
       setOllama(res);
     } finally {
       setChecking(false);
@@ -67,7 +73,7 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
   };
 
   useEffect(() => {
-    probeOllama(config.ollama_url);
+    probeOllama(config);
   }, []);
 
   const pickDir = async (field: keyof AppConfig) => {
@@ -179,18 +185,51 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
       </header>
 
       <div className="grid-2" style={{ marginBottom: 18 }}>
-        {/* Ollama Local Brain Card */}
+        {/* AI Brain Engine Card (Ollama or OpenAI-Compatible API) */}
         <section className="card">
-          <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", marginBottom: 14 }}>
+          <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", marginBottom: 12 }}>
             <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
               <Cpu size={17} color="var(--seal-red)" />
               <h2 className="font-serif" style={{ fontSize: 18 }}>
-                本地 Ollama 大脑配置
+                AI 大脑引擎配置
               </h2>
             </div>
             <button className="btn btn-sm" onClick={() => probeOllama()} disabled={checking}>
               <RefreshCw size={12} />
               <span>{checking ? "检测中..." : "检测连接"}</span>
+            </button>
+          </div>
+
+          {/* Provider Switcher */}
+          <div style={{ display: "flex", gap: 8, marginBottom: 14 }}>
+            <button
+              type="button"
+              className={`btn btn-sm ${(draft.ai_provider || "ollama") !== "openai" ? "btn-primary" : ""}`}
+              style={{ flex: 1, justifyContent: "center" }}
+              onClick={() => {
+                const next = { ...draft, ai_provider: "ollama" };
+                setDraft(next);
+                probeOllama(next);
+              }}
+            >
+              本地 Ollama
+            </button>
+            <button
+              type="button"
+              className={`btn btn-sm ${(draft.ai_provider || "ollama") === "openai" ? "btn-primary" : ""}`}
+              style={{ flex: 1, justifyContent: "center" }}
+              onClick={() => {
+                const next = {
+                  ...draft,
+                  ai_provider: "openai",
+                  openai_base_url: draft.openai_base_url || "https://api.deepseek.com/v1",
+                  openai_model: draft.openai_model || "deepseek-chat",
+                };
+                setDraft(next);
+                setOllama(null);
+              }}
+            >
+              OpenAI 兼容 API
             </button>
           </div>
 
@@ -211,72 +250,154 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
               {ollama.reachable ? <CheckCircle2 size={15} /> : <XCircle size={15} />}
               <span>
                 {ollama.reachable
-                  ? `Ollama 在线 · 已发现 ${ollama.models.length} 个本地模型`
-                  : `无法连接 Ollama：${ollama.error}`}
+                  ? (draft.ai_provider || "ollama") === "openai"
+                    ? `OpenAI 兼容接口连通正常${ollama.models.length ? ` · 可选 ${ollama.models.length} 个模型` : ""}`
+                    : `Ollama 在线 · 已发现 ${ollama.models.length} 个本地模型`
+                  : `无法连接：${ollama.error}`}
               </span>
             </div>
           )}
 
-          <div className="form-group">
-            <label className="form-label">Ollama API 地址</label>
-            <input
-              className="text-input font-mono"
-              value={draft.ollama_url}
-              onChange={(e) => setDraft({ ...draft, ollama_url: e.target.value })}
-            />
-          </div>
-
-          <div className="form-group">
-            <label className="form-label">🧠 深度推理主模型（Stage 2/3）</label>
-            {ollama?.models?.length ? (
-              <select
-                className="select-input font-mono"
-                value={draft.brain_model}
-                onChange={(e) => setDraft({ ...draft, brain_model: e.target.value })}
-              >
-                {!ollama.models.includes(draft.brain_model) && (
-                  <option value={draft.brain_model}>{draft.brain_model}</option>
-                )}
-                {ollama.models.map((m) => (
-                  <option key={m} value={m}>
-                    {m}
-                  </option>
+          {(draft.ai_provider || "ollama") === "openai" ? (
+            <>
+              <div style={{ display: "flex", flexWrap: "wrap", gap: 6, marginBottom: 12 }}>
+                {[
+                  { label: "DeepSeek", url: "https://api.deepseek.com/v1", model: "deepseek-chat" },
+                  { label: "硅基流动", url: "https://api.siliconflow.cn/v1", model: "Qwen/Qwen2.5-72B-Instruct" },
+                  { label: "智谱 GLM", url: "https://open.bigmodel.cn/api/paas/v4", model: "glm-4-flash" },
+                  { label: "OpenRouter", url: "https://openrouter.ai/api/v1", model: "deepseek/deepseek-chat" },
+                ].map((p) => (
+                  <button
+                    key={p.label}
+                    type="button"
+                    className="btn btn-sm"
+                    style={{ fontSize: 11.5, padding: "3px 8px" }}
+                    onClick={() =>
+                      setDraft({
+                        ...draft,
+                        openai_base_url: p.url,
+                        openai_model: p.model,
+                      })
+                    }
+                  >
+                    {p.label}
+                  </button>
                 ))}
-              </select>
-            ) : (
-              <input
-                className="text-input font-mono"
-                value={draft.brain_model}
-                onChange={(e) => setDraft({ ...draft, brain_model: e.target.value })}
-              />
-            )}
-          </div>
+              </div>
 
-          <div className="form-group">
-            <label className="form-label">👁️ 视觉识图模型（Stage 1 · keep_alive=0 秒放显存）</label>
-            {ollama?.models?.length ? (
-              <select
-                className="select-input font-mono"
-                value={draft.vision_model}
-                onChange={(e) => setDraft({ ...draft, vision_model: e.target.value })}
-              >
-                {!ollama.models.includes(draft.vision_model) && (
-                  <option value={draft.vision_model}>{draft.vision_model}</option>
+              <div className="form-group">
+                <label className="form-label">Base URL（标准 OpenAI 兼容地址）</label>
+                <input
+                  className="text-input font-mono"
+                  placeholder="https://api.deepseek.com/v1"
+                  value={draft.openai_base_url || ""}
+                  onChange={(e) => setDraft({ ...draft, openai_base_url: e.target.value })}
+                />
+              </div>
+
+              <div className="form-group">
+                <label className="form-label">API Key（仅保存在本机 config.json）</label>
+                <input
+                  type="password"
+                  className="text-input font-mono"
+                  placeholder="sk-..."
+                  value={draft.openai_api_key || ""}
+                  onChange={(e) => setDraft({ ...draft, openai_api_key: e.target.value })}
+                />
+              </div>
+
+              <div className="form-group">
+                <label className="form-label">主推理模型（Model ID）</label>
+                <input
+                  className="text-input font-mono"
+                  list="openai-detected-models"
+                  placeholder="deepseek-chat"
+                  value={draft.openai_model || ""}
+                  onChange={(e) => setDraft({ ...draft, openai_model: e.target.value })}
+                />
+                {ollama?.reachable && ollama.models.length > 0 && (
+                  <datalist id="openai-detected-models">
+                    {ollama.models.map((m) => (
+                      <option key={m} value={m} />
+                    ))}
+                  </datalist>
                 )}
-                {ollama.models.map((m) => (
-                  <option key={m} value={m}>
-                    {m}
-                  </option>
-                ))}
-              </select>
-            ) : (
-              <input
-                className="text-input font-mono"
-                value={draft.vision_model}
-                onChange={(e) => setDraft({ ...draft, vision_model: e.target.value })}
-              />
-            )}
-          </div>
+              </div>
+
+              <div className="form-group">
+                <label className="form-label">视觉识图模型（选填，留空则沿用主模型）</label>
+                <input
+                  className="text-input font-mono"
+                  placeholder="如 Qwen/Qwen2.5-VL-72B-Instruct 或留空"
+                  value={draft.openai_vision_model || ""}
+                  onChange={(e) => setDraft({ ...draft, openai_vision_model: e.target.value })}
+                />
+              </div>
+            </>
+          ) : (
+            <>
+              <div className="form-group">
+                <label className="form-label">Ollama API 地址</label>
+                <input
+                  className="text-input font-mono"
+                  value={draft.ollama_url}
+                  onChange={(e) => setDraft({ ...draft, ollama_url: e.target.value })}
+                />
+              </div>
+
+              <div className="form-group">
+                <label className="form-label">🧠 深度推理主模型（Stage 2/3）</label>
+                {ollama?.models?.length ? (
+                  <select
+                    className="select-input font-mono"
+                    value={draft.brain_model}
+                    onChange={(e) => setDraft({ ...draft, brain_model: e.target.value })}
+                  >
+                    {!ollama.models.includes(draft.brain_model) && (
+                      <option value={draft.brain_model}>{draft.brain_model}</option>
+                    )}
+                    {ollama.models.map((m) => (
+                      <option key={m} value={m}>
+                        {m}
+                      </option>
+                    ))}
+                  </select>
+                ) : (
+                  <input
+                    className="text-input font-mono"
+                    value={draft.brain_model}
+                    onChange={(e) => setDraft({ ...draft, brain_model: e.target.value })}
+                  />
+                )}
+              </div>
+
+              <div className="form-group">
+                <label className="form-label">👁️ 视觉识图模型（Stage 1 · keep_alive=0 秒放显存）</label>
+                {ollama?.models?.length ? (
+                  <select
+                    className="select-input font-mono"
+                    value={draft.vision_model}
+                    onChange={(e) => setDraft({ ...draft, vision_model: e.target.value })}
+                  >
+                    {!ollama.models.includes(draft.vision_model) && (
+                      <option value={draft.vision_model}>{draft.vision_model}</option>
+                    )}
+                    {ollama.models.map((m) => (
+                      <option key={m} value={m}>
+                        {m}
+                      </option>
+                    ))}
+                  </select>
+                ) : (
+                  <input
+                    className="text-input font-mono"
+                    value={draft.vision_model}
+                    onChange={(e) => setDraft({ ...draft, vision_model: e.target.value })}
+                  />
+                )}
+              </div>
+            </>
+          )}
 
           <div className="grid-2">
             <div className="form-group">

@@ -14,11 +14,21 @@ pub struct AppConfig {
     pub screenshots_dir: String,
     pub bookmarks_md_path: String,
     pub ocr_output_dir: String,
+    #[serde(default = "default_ai_provider")]
+    pub ai_provider: String,
     pub ollama_url: String,
     pub brain_model: String,
     pub vision_model: String,
     pub fallback_model: String,
     pub num_ctx: u32,
+    #[serde(default = "default_openai_base_url")]
+    pub openai_base_url: String,
+    #[serde(default)]
+    pub openai_api_key: String,
+    #[serde(default = "default_openai_model")]
+    pub openai_model: String,
+    #[serde(default)]
+    pub openai_vision_model: String,
     pub enable_inbox_watcher: bool,
     pub enable_wechat_copy: bool,
     pub enable_screenshots_watcher: bool,
@@ -58,6 +68,18 @@ fn default_update_repo() -> String {
     "learning-kai/FolioMind".to_string()
 }
 
+fn default_ai_provider() -> String {
+    "ollama".to_string()
+}
+
+fn default_openai_base_url() -> String {
+    "https://api.deepseek.com/v1".to_string()
+}
+
+fn default_openai_model() -> String {
+    "deepseek-chat".to_string()
+}
+
 impl Default for AppConfig {
     fn default() -> Self {
         let dl = dirs::download_dir()
@@ -86,11 +108,16 @@ impl Default for AppConfig {
                 .join("ScannedPdfOCR")
                 .to_string_lossy()
                 .to_string(),
+            ai_provider: default_ai_provider(),
             ollama_url: "http://127.0.0.1:11434".to_string(),
             brain_model: "bonsai-2:27b".to_string(),
             vision_model: "mimo-v2.6:9b".to_string(),
             fallback_model: "mimo-v2.6:9b".to_string(),
             num_ctx: 12288,
+            openai_base_url: default_openai_base_url(),
+            openai_api_key: String::new(),
+            openai_model: default_openai_model(),
+            openai_vision_model: String::new(),
             enable_inbox_watcher: true,
             enable_wechat_copy: false,
             enable_screenshots_watcher: true,

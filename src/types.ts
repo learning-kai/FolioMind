@@ -9,11 +9,16 @@ export interface AppConfig {
   screenshots_dir: string;
   bookmarks_md_path: string;
   ocr_output_dir: string;
+  ai_provider: "ollama" | "openai" | string;
   ollama_url: string;
   brain_model: string;
   vision_model: string;
   fallback_model: string;
   num_ctx: number;
+  openai_base_url: string;
+  openai_api_key: string;
+  openai_model: string;
+  openai_vision_model: string;
   enable_inbox_watcher: boolean;
   enable_wechat_copy: boolean;
   enable_screenshots_watcher: boolean;
