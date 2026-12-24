@@ -126,7 +126,7 @@ export const FileSearchPanel: React.FC<FileSearchPanelProps> = ({
         deepContentScan: deepScan,
         autoBriefUnindexed: false,
         useAiSemantic: aiSemantic,
-        includeWebsites: aiSemantic ? includeWebsites : false,
+        includeWebsites,
         limit: 40,
       });
       if (seq !== reqSeqRef.current) return;
@@ -177,7 +177,7 @@ export const FileSearchPanel: React.FC<FileSearchPanelProps> = ({
       runSearch(query, scope, false);
     }, 110);
     return () => clearTimeout(timer);
-  }, [query, scope, deepScan]);
+  }, [query, scope, deepScan, includeWebsites]);
 
   const handleInspect = async (hit: FileSearchHit) => {
     if (inspectingPath) return;
@@ -567,8 +567,8 @@ export const FileSearchPanel: React.FC<FileSearchPanelProps> = ({
                   result.web_hits && result.web_hits.length > 0
                     ? ` · ${result.web_hits.length} 条网页`
                     : ""
-                }（扫描 ${result.total_scanned} 文件 · 知识库已建档 ${result.indexed_count} 份 · 耗时 ${result.elapsed_ms}ms）`
-              : `已建档知识库共 ${result.indexed_count} 份文件，当前展示最近 ${displayedHits.length} 份`}
+                }（扫描 ${result.total_scanned} 文件 · AI 已读懂 ${result.indexed_count} 份，其余按文件名/路径极速搜 · 耗时 ${result.elapsed_ms}ms）`
+              : `AI 已读懂 ${result.indexed_count} 份精选文件（其余全部本地文件均支持极速搜），当前展示最近 ${displayedHits.length} 份`}
           </span>
           <span style={{ fontSize: 12, color: "var(--ink-muted)" }}>
             MCP <span className="font-mono">foliomind_smart_find</span> 已默认支持本地 AI 语义搜索
@@ -589,7 +589,9 @@ export const FileSearchPanel: React.FC<FileSearchPanelProps> = ({
                 <div style={{ display: "flex", alignItems: "flex-start", justifyContent: "space-between", gap: 10 }}>
                   <div style={{ minWidth: 0, flex: 1 }}>
                     <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
-                      <strong style={{ fontSize: 13.5 }}>{w.title}</strong>
+                      <strong style={{ fontSize: 13.5 }}>
+                        <HighlightText text={w.title} query={result.query} />
+                      </strong>
                       <span className="pill pill-type">{w.category}</span>
                       {w.matched_in.slice(0, 2).map((m) => (
                         <span key={m} className="pill pill-seal">

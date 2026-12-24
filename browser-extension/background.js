@@ -1,6 +1,32 @@
-const BRIDGE_HOST = "127.0.0.1";
 const BRIDGE_PORT = 41937;
-const BRIDGE_BASE = `${"http"}://${BRIDGE_HOST}:${BRIDGE_PORT}`;
+const BRIDGE_CANDIDATES = [
+  `${"http"}://127.0.0.1:${BRIDGE_PORT}`,
+  `${"http"}://localhost:${BRIDGE_PORT}`,
+];
+let BRIDGE_BASE = BRIDGE_CANDIDATES[0];
+const HEARTBEAT_ALARM = "foliomind-bridge-heartbeat";
+
+async function fetchBridge(path, init = {}, timeoutMs = 1800) {
+  const order = [BRIDGE_BASE, ...BRIDGE_CANDIDATES.filter((b) => b !== BRIDGE_BASE)];
+  let lastErr = null;
+  for (const base of order) {
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), timeoutMs);
+    try {
+      const res = await fetch(`${base}${path}`, { ...init, signal: ctrl.signal, cache: "no-store" });
+      clearTimeout(timer);
+      if (res.ok) {
+        BRIDGE_BASE = base;
+        return res;
+      }
+      lastErr = new Error(`HTTP ${res.status}`);
+    } catch (err) {
+      clearTimeout(timer);
+      lastErr = err;
+    }
+  }
+  throw lastErr || new Error("bridge unreachable");
+}
 
 const MENU_CLIP_PAGE = "foliomind-clip-page";
 const MENU_CLIP_SELECTION = "foliomind-clip-selection";
@@ -71,13 +97,12 @@ async function flushOfflineQueue() {
 
 async function checkDesktopHealthAndAutoUpdate() {
   try {
-    const ctrl = new AbortController();
-    const timer = setTimeout(() => ctrl.abort(), 1400);
-    const res = await fetch(`${BRIDGE_BASE}/api/health`, { signal: ctrl.signal });
-    clearTimeout(timer);
-    if (!res.ok) return;
+    const res = await fetchBridge("/api/health", {}, 1600);
     const data = await res.json();
     if (!data || !data.ok) return;
+
+    // Keep toolbar icon quietly synced (clear offline dot if previously shown)
+    chrome.action.setBadgeText({ text: "" });
 
     // 1. Flush any offline-queued clips now that desktop app is online
     await flushOfflineQueue();
@@ -109,23 +134,37 @@ async function checkDesktopHealthAndAutoUpdate() {
       });
       chrome.runtime.reload();
     }
+  } catch (_) {
+    chrome.action.setBadgeText({ text: "·" });
+    chrome.action.setBadgeBackgroundColor({ color: "#8c7a6b" });
+  }
+}
+
+function ensureHeartbeatAlarm() {
+  try {
+    chrome.alarms.create(HEARTBEAT_ALARM, { periodInMinutes: 0.5 });
   } catch (_) {}
 }
 
 chrome.runtime.onInstalled.addListener(() => {
   setupContextMenus();
+  ensureHeartbeatAlarm();
   checkDesktopHealthAndAutoUpdate();
 });
 
 chrome.runtime.onStartup.addListener(() => {
   setupContextMenus();
+  ensureHeartbeatAlarm();
   checkDesktopHealthAndAutoUpdate();
 });
 
-// Periodically check for desktop reconnection & extension updates while worker is active
-setInterval(() => {
-  checkDesktopHealthAndAutoUpdate();
-}, 180_000);
+chrome.alarms.onAlarm.addListener((alarm) => {
+  if (alarm && alarm.name === HEARTBEAT_ALARM) {
+    checkDesktopHealthAndAutoUpdate();
+  }
+});
+
+ensureHeartbeatAlarm();
 
 function setBadge(text, color, clearAfterMs = 0) {
   chrome.action.setBadgeText({ text });

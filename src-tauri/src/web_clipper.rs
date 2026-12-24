@@ -1385,7 +1385,6 @@ async fn analyze_webpage_with_ollama(
 
         match client
             .post(&endpoint)
-            .timeout(Duration::from_secs(120))
             .json(&payload)
             .send()
             .await

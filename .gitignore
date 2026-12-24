@@ -25,3 +25,6 @@ Thumbs.db
 
 # Local WorkBuddy agent workspace / scratch files
 .workbuddy/
+
+# Local runtime downloads / generated organizing rules
+/Downloads/

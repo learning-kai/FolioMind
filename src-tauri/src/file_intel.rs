@@ -439,7 +439,6 @@ async fn analyze_document_with_ollama(
         });
         match client
             .post(&endpoint)
-            .timeout(Duration::from_secs(90))
             .json(&payload)
             .send()
             .await
@@ -1261,14 +1260,9 @@ async fn call_ollama_json<T: serde::de::DeserializeOwned>(
         models.push(cfg.fallback_model.clone());
     }
 
-    let deadline = Instant::now() + Duration::from_secs(timeout_secs);
+    let deadline = (timeout_secs > 0).then(|| Instant::now() + Duration::from_secs(timeout_secs));
     let mut last_err = anyhow::anyhow!("Ollama 未返回有效 JSON");
     for model in models {
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        if remaining.as_millis() < 800 {
-            last_err = anyhow::anyhow!("本地 AI 响应超时（已超过 {timeout_secs}s，自动回退本地检索）");
-            break;
-        }
         let payload = json!({
             "model": model,
             "messages": [
@@ -1284,12 +1278,16 @@ async fn call_ollama_json<T: serde::de::DeserializeOwned>(
                 "num_ctx": cfg.num_ctx.min(max_ctx as u32)
             }
         });
-        match client
-            .post(&endpoint)
-            .timeout(remaining)
-            .json(&payload)
-            .send()
-            .await
+        let mut req = client.post(&endpoint).json(&payload);
+        if let Some(dl) = deadline {
+            let remaining = dl.saturating_duration_since(Instant::now());
+            if remaining.as_millis() < 800 {
+                last_err = anyhow::anyhow!("本地 AI 响应超时（已超过 {timeout_secs}s，自动回退本地检索）");
+                break;
+            }
+            req = req.timeout(remaining);
+        }
+        match req.send().await
         {
             Ok(resp) if resp.status().is_success() => {
                 if let Ok(v) = resp.json::<Value>().await {
@@ -1365,8 +1363,8 @@ async fn ai_expand_search_query(
 要求：每组 3~6 个精准短词（2~12字符），禁止重复整句。"
     );
 
-    // Strict 10s total budget so AI semantic search NEVER hangs
-    let res = call_ollama_json::<AiQueryExpansion>(cfg, system_prompt, &user_prompt, 10, 2048).await?;
+    // No artificial timeout: let slow local Ollama models finish cleanly
+    let res = call_ollama_json::<AiQueryExpansion>(cfg, system_prompt, &user_prompt, 0, 2048).await?;
     if let Ok(mut guard) = ai_expansion_cache().write() {
         if guard.len() >= 64 {
             guard.clear();
@@ -1448,7 +1446,7 @@ async fn ai_rerank_and_answer(
     );
 
     // Strict 14s total budget so rerank never freezes the UI
-    call_ollama_json::<AiRerankResult>(cfg, system_prompt, &user_prompt, 14, 4096).await
+    call_ollama_json::<AiRerankResult>(cfg, system_prompt, &user_prompt, 0, 4096).await
 }
 
 pub fn search_saved_websites(
@@ -1458,67 +1456,156 @@ pub fn search_saved_websites(
     limit: usize,
 ) -> Vec<WebSearchHit> {
     let q_low = query.trim().to_lowercase();
-    let exp_low: Vec<String> = expanded_terms.iter().map(|s| s.to_lowercase()).collect();
+    let mut exp_low: Vec<String> = expanded_terms.iter().map(|s| s.to_lowercase()).collect();
+    // Always include 0ms built-in concept synsets (e.g. vpn <-> 梯子/代理/节点/clash) as low-priority fallback
+    for syn in pinyin_match::expand_fleeting_thought(&q_low) {
+        let s = syn.to_string();
+        if !exp_low.contains(&s) && s != q_low {
+            exp_low.push(s);
+        }
+    }
     if base_tokens.is_empty() && exp_low.is_empty() {
         return Vec::new();
     }
+    let query_is_ascii = !q_low.is_empty()
+        && q_low
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c.is_ascii_whitespace() || c == '-' || c == '_');
 
     let sites = web_clipper::load_websites_arc();
     let mut hits: Vec<WebSearchHit> = Vec::new();
 
     for site in sites.iter() {
         let title_low = site.title.to_lowercase();
-        let meta_low = format!(
-            "{} {} {} {} {} {} {}",
-            site.category,
-            site.site_type,
+        let note_low = site.user_note.to_lowercase();
+        let tags_domain_low = format!(
+            "{} {} {} {}",
             site.domain,
             site.tags.join(" "),
-            site.user_note,
-            site.target_audience,
-            site.pricing_model
+            site.category,
+            site.site_type
         )
         .to_lowercase();
-        let body_low = format!(
-            "{} {} {} {} {} {}",
+        let summary_low = format!(
+            "{} {} {} {} {} {} {}",
             site.site_positioning,
             site.core_features.join(" "),
             site.use_cases.join(" "),
             site.summary,
             site.key_points.join(" "),
-            site.content_excerpt
+            site.target_audience,
+            site.pricing_model
         )
         .to_lowercase();
+        let excerpt_low = site.content_excerpt.to_lowercase();
 
         let mut score = 0.0f64;
         let mut matched_in = Vec::new();
 
-        if !base_tokens.is_empty() {
-            let t_hits = base_tokens.iter().filter(|t| title_low.contains(t.as_str())).count();
-            if t_hits > 0 {
-                score += 32.0 * (t_hits as f64 / base_tokens.len() as f64);
-                if title_low.contains(&q_low) {
-                    score += 14.0;
+        // Tier 1 & Tier 2: Strict literal matches in Title > User Note > Tags/Domain
+        if !q_low.is_empty() {
+            if title_low.contains(&q_low) {
+                score += 130.0;
+                if title_low.starts_with(&q_low) {
+                    score += 15.0;
                 }
                 matched_in.push("网页标题".to_string());
             }
-            let m_hits = base_tokens.iter().filter(|t| meta_low.contains(t.as_str())).count();
-            if m_hits > 0 {
-                score += 22.0 * (m_hits as f64 / base_tokens.len() as f64);
-                matched_in.push("分类标签".to_string());
+            if !note_low.is_empty() && note_low.contains(&q_low) {
+                score += 115.0;
+                matched_in.push("个人备注".to_string());
             }
-            let b_hits = base_tokens.iter().filter(|t| body_low.contains(t.as_str())).count();
-            if b_hits > 0 {
-                score += 36.0 * (b_hits as f64 / base_tokens.len() as f64);
-                matched_in.push("网页摘要".to_string());
+            if tags_domain_low.contains(&q_low) {
+                score += 95.0;
+                matched_in.push("标签域名".to_string());
             }
         }
 
+        if !base_tokens.is_empty() {
+            let t_hits = base_tokens.iter().filter(|t| title_low.contains(t.as_str())).count();
+            if t_hits > 0 {
+                score += 70.0 * (t_hits as f64 / base_tokens.len() as f64);
+                if !matched_in.iter().any(|m| m == "网页标题") {
+                    matched_in.push("网页标题".to_string());
+                }
+            }
+            if !note_low.is_empty() {
+                let n_hits = base_tokens.iter().filter(|t| note_low.contains(t.as_str())).count();
+                if n_hits > 0 {
+                    score += 60.0 * (n_hits as f64 / base_tokens.len() as f64);
+                    if !matched_in.iter().any(|m| m == "个人备注") {
+                        matched_in.push("个人备注".to_string());
+                    }
+                }
+            }
+            let m_hits = base_tokens
+                .iter()
+                .filter(|t| tags_domain_low.contains(t.as_str()))
+                .count();
+            if m_hits > 0 {
+                score += 45.0 * (m_hits as f64 / base_tokens.len() as f64);
+                if !matched_in.iter().any(|m| m == "标签域名") {
+                    matched_in.push("标签域名".to_string());
+                }
+            }
+            // Tier 3: Summary/Features > Raw Content Excerpt (prevents incidental body mentions from beating title/note)
+            let s_hits = base_tokens
+                .iter()
+                .filter(|t| summary_low.contains(t.as_str()))
+                .count();
+            if s_hits > 0 {
+                score += 35.0 * (s_hits as f64 / base_tokens.len() as f64);
+                matched_in.push("网页摘要".to_string());
+            }
+            let x_hits = base_tokens
+                .iter()
+                .filter(|t| excerpt_low.contains(t.as_str()))
+                .count();
+            if x_hits > 0 {
+                score += 16.0 * (x_hits as f64 / base_tokens.len() as f64);
+                if !matched_in.iter().any(|m| m == "网页摘要") {
+                    matched_in.push("正文片段".to_string());
+                }
+            }
+        }
+
+        // Tier 4: ASCII-only pinyin initials/full match on title & personal note (never CJK homophones)
+        if score == 0.0 && query_is_ascii && q_low.len() >= 2 {
+            let (t_full, t_init) = pinyin_match::to_pinyin_keys(&site.title);
+            let p_title = pinyin_match::pinyin_match_score(&q_low, &t_full, &t_init);
+            if p_title >= 0.70 {
+                score += 28.0 * p_title;
+                matched_in.push("拼音联想".to_string());
+            } else if !site.user_note.is_empty() {
+                let (n_full, n_init) = pinyin_match::to_pinyin_keys(&site.user_note);
+                let p_note = pinyin_match::pinyin_match_score(&q_low, &n_full, &n_init);
+                if p_note >= 0.70 {
+                    score += 22.0 * p_note;
+                    matched_in.push("拼音联想".to_string());
+                }
+            }
+        }
+
+        // Tier 5: Concept synset & AI semantic expansion (strictly low-priority fallback so literal matches always win #1)
         if !exp_low.is_empty() {
-            let combined = format!("{title_low} {meta_low} {body_low}");
-            let e_hits = exp_low.iter().filter(|t| combined.contains(t.as_str())).count();
-            if e_hits > 0 {
-                score += 28.0 * (e_hits as f64 / exp_low.len().min(6) as f64).min(1.0);
+            let primary_text = format!("{title_low} {note_low} {tags_domain_low}");
+            let e_primary = exp_low.iter().filter(|t| primary_text.contains(t.as_str())).count();
+            let e_body = exp_low
+                .iter()
+                .filter(|t| summary_low.contains(t.as_str()) || excerpt_low.contains(t.as_str()))
+                .count();
+            if e_primary > 0 || e_body > 0 {
+                if score == 0.0 {
+                    if e_primary > 0 {
+                        score += 26.0 * (e_primary as f64 / exp_low.len().min(4) as f64).min(1.0);
+                    }
+                    if e_body > 0 {
+                        score += 12.0 * (e_body as f64 / exp_low.len().min(5) as f64).min(1.0);
+                    }
+                } else {
+                    // Minor tie-breaker only when already literally matched
+                    score += 6.0 * ((e_primary + e_body) as f64 / exp_low.len().min(4) as f64).min(1.0);
+                }
                 if !matched_in.iter().any(|m| m == "语义扩展") {
                     matched_in.push("语义扩展".to_string());
                 }

@@ -1357,7 +1357,6 @@ async fn ask_vault_cmd(
         });
         match client
             .post(&endpoint)
-            .timeout(std::time::Duration::from_secs(45))
             .json(&payload)
             .send()
             .await

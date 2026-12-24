@@ -263,90 +263,123 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
       });
     }
 
-    // 2. Live matched files (Folder DNA + Brief + optional AI Reason)
-    for (const hit of fileHits) {
-      const subParts = [hit.ai_reason ? `✦ ${hit.ai_reason}` : "", hit.folder_dna, hit.brief]
-        .filter(Boolean)
-        .join(" · ");
-      list.push({
-        id: `file-${hit.path}`,
-        group: "直达文件（目录DNA + 简述）",
-        title: hit.name,
-        subtitle: subParts,
-        badge: hit.matched_in[0] || hit.doc_type,
-        icon: <FileText size={15} color="var(--cobalt)" />,
-        onRun: () => {
-          api.openPath(hit.path);
-          onClose();
-        },
-        onAltRun: () => {
-          api.revealPath(hit.path);
-          onClose();
-        },
-      });
-    }
+    // Pre-compute tiered website matches (Title > User Note > Tags/Domain > Summary)
+    const scoredWebs =
+      aiWebHits.length > 0
+        ? []
+        : qLow.length > 0
+        ? websites
+            .map((w) => {
+              const titleLow = (w.title || "").toLowerCase();
+              const noteLow = (w.user_note || "").toLowerCase();
+              const metaText = [w.domain, w.category, ...(w.tags || [])].filter(Boolean).join(" ");
+              const metaLow = metaText.toLowerCase();
+              const bodyText = [
+                w.site_type,
+                w.site_positioning,
+                w.summary,
+                ...(w.core_features || []),
+                ...(w.use_cases || []),
+              ]
+                .filter(Boolean)
+                .join(" ");
 
-    // 3. Matched saved websites (prefer AI semantic web hits when available)
-    if (aiWebHits.length > 0) {
-      for (const w of aiWebHits.slice(0, 4)) {
+              let score = 0;
+              if (titleLow.includes(qLow)) score += 220 + (titleLow.startsWith(qLow) ? 25 : 0);
+              if (noteLow && noteLow.includes(qLow)) score += 175;
+              if (metaLow.includes(qLow)) score += 120;
+
+              const titleFuzzy = fuzzyScoreCjk(qLow, w.title || "");
+              const noteFuzzy = w.user_note ? fuzzyScoreCjk(qLow, w.user_note) : 0;
+              const metaFuzzy = fuzzyScoreCjk(qLow, metaText);
+              const bodyFuzzy = fuzzyScoreCjk(qLow, bodyText);
+              score += titleFuzzy * 1.4 + noteFuzzy * 1.1 + metaFuzzy * 0.7 + bodyFuzzy * 0.35;
+              return { w, score };
+            })
+            .filter((x) => x.score > 0)
+            .sort((a, b) => b.score - a.score)
+            .slice(0, 5)
+        : [];
+
+    const topWebStrong =
+      (aiWebHits.length > 0 && aiWebHits[0].score >= 95) ||
+      (scoredWebs.length > 0 && scoredWebs[0].score >= 160);
+    const topFileExact = fileHits.length > 0 && fileHits[0].score >= 110;
+    const putWebFirst = topWebStrong && !topFileExact;
+
+    const pushFiles = () => {
+      for (const hit of fileHits) {
+        const subParts = [hit.ai_reason ? `✦ ${hit.ai_reason}` : "", hit.folder_dna, hit.brief]
+          .filter(Boolean)
+          .join(" · ");
         list.push({
-          id: `ai-web-${w.id}`,
-          group: "网页智库",
-          title: w.title,
-          subtitle: `${w.ai_reason ? `✦ ${w.ai_reason} · ` : ""}${w.domain} · ${w.summary}`,
-          badge: w.matched_in[0] || w.category,
-          icon: <ExternalLink size={15} color="var(--sage)" />,
+          id: `file-${hit.path}`,
+          group: "直达文件（目录DNA + 简述）",
+          title: hit.name,
+          subtitle: subParts,
+          badge: hit.matched_in[0] || hit.doc_type,
+          icon: <FileText size={15} color="var(--cobalt)" />,
           onRun: () => {
-            api.openPath(w.url);
+            api.openPath(hit.path);
             onClose();
           },
           onAltRun: () => {
-            if (w.markdown_path) api.openPath(w.markdown_path);
+            api.revealPath(hit.path);
             onClose();
           },
         });
       }
-    } else if (qLow.length > 0) {
-      const matchedWebs = websites
-        .map((w) => {
-          const hay = [
-            w.title,
-            w.domain,
-            w.category,
-            w.site_type,
-            w.site_positioning,
-            w.summary,
-            ...(w.core_features || []),
-            ...(w.use_cases || []),
-            ...(w.tags || []),
-            w.user_note,
-          ]
-            .filter(Boolean)
-            .join(" ");
-          return { w, score: fuzzyScoreCjk(qLow, hay) };
-        })
-        .filter((x) => x.score > 0)
-        .sort((a, b) => b.score - a.score)
-        .slice(0, 5)
-        .map((x) => x.w);
-      for (const w of matchedWebs) {
-        list.push({
-          id: `web-${w.id}`,
-          group: "网页智库",
-          title: w.title,
-          subtitle: `${w.domain} · ${w.site_positioning || w.summary}`,
-          badge: w.category,
-          icon: <ExternalLink size={15} color="var(--sage)" />,
-          onRun: () => {
-            api.openPath(w.final_url);
-            onClose();
-          },
-          onAltRun: () => {
-            if (w.markdown_path) api.openPath(w.markdown_path);
-            onClose();
-          },
-        });
+    };
+
+    const pushWebs = () => {
+      if (aiWebHits.length > 0) {
+        for (const w of aiWebHits.slice(0, 4)) {
+          list.push({
+            id: `ai-web-${w.id}`,
+            group: "网页智库",
+            title: w.title,
+            subtitle: `${w.ai_reason ? `✦ ${w.ai_reason} · ` : ""}${w.domain} · ${w.summary}`,
+            badge: w.matched_in[0] || w.category,
+            icon: <ExternalLink size={15} color="var(--sage)" />,
+            onRun: () => {
+              api.openPath(w.url);
+              onClose();
+            },
+            onAltRun: () => {
+              if (w.markdown_path) api.openPath(w.markdown_path);
+              onClose();
+            },
+          });
+        }
+      } else {
+        for (const { w } of scoredWebs) {
+          list.push({
+            id: `web-${w.id}`,
+            group: "网页智库",
+            title: w.title,
+            subtitle: `${w.user_note ? `✎ ${w.user_note} · ` : ""}${w.domain} · ${w.site_positioning || w.summary}`,
+            badge: w.category,
+            icon: <ExternalLink size={15} color="var(--sage)" />,
+            onRun: () => {
+              api.openPath(w.final_url);
+              onClose();
+            },
+            onAltRun: () => {
+              if (w.markdown_path) api.openPath(w.markdown_path);
+              onClose();
+            },
+          });
+        }
       }
+    };
+
+    // 2 & 3. Order Files vs Websites dynamically so exact title/note hits always rank first
+    if (putWebFirst) {
+      pushWebs();
+      pushFiles();
+    } else {
+      pushFiles();
+      pushWebs();
     }
 
     // 3.5 Pinpoint Paragraph Hits (fuzzy memory -> exact passage inside long articles/files)

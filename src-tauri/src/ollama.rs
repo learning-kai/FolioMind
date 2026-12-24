@@ -75,10 +75,10 @@ async fn chat_request(
         payload["format"] = json!("json");
     }
 
+    let _ = timeout_secs;
     let client = crate::config::shared_http_client();
     let resp = client
         .post(&url)
-        .timeout(Duration::from_secs(timeout_secs))
         .json(&payload)
         .send()
         .await

@@ -452,7 +452,6 @@ async fn embed_batch_ollama(
     let url = format!("{base}/api/embed");
     if let Ok(resp) = client
         .post(&url)
-        .timeout(Duration::from_secs(25))
         .json(&json!({ "model": model, "input": inputs }))
         .send()
         .await
@@ -486,7 +485,6 @@ async fn embed_batch_ollama(
     for text in inputs {
         let resp = client
             .post(&legacy_url)
-            .timeout(Duration::from_secs(12))
             .json(&json!({ "model": model, "prompt": text }))
             .send()
             .await

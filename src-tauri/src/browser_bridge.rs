@@ -251,11 +251,10 @@ async fn handle_connection(
             }
         }
         ("POST", "/api/open-app") => {
-            if let Some(win) = app.get_webview_window("main") {
-                let _ = win.show();
-                let _ = win.unminimize();
-                let _ = win.set_focus();
-            }
+            let app_h = app.clone();
+            let _ = app.run_on_main_thread(move || {
+                crate::show_main_window(&app_h);
+            });
             let _ = app.emit("foliomind://navigate", "web");
             write_json(&mut stream, 200, &json!({"ok": true})).await?;
         }
@@ -346,6 +345,7 @@ async fn write_cors_preflight(stream: &mut TcpStream) -> std::io::Result<()> {
         "Access-Control-Allow-Origin: *\r\n",
         "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n",
         "Access-Control-Allow-Headers: Content-Type\r\n",
+        "Access-Control-Allow-Private-Network: true\r\n",
         "Access-Control-Max-Age: 86400\r\n",
         "Connection: close\r\n\r\n"
     );
@@ -369,6 +369,8 @@ async fn write_json(stream: &mut TcpStream, status: u16, body: &Value) -> std::i
          Access-Control-Allow-Origin: *\r\n\
          Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n\
          Access-Control-Allow-Headers: Content-Type\r\n\
+         Access-Control-Allow-Private-Network: true\r\n\
+         Cache-Control: no-store\r\n\
          Connection: close\r\n\r\n",
         bytes.len()
     );

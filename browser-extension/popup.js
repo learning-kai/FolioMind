@@ -1,6 +1,32 @@
-const BRIDGE_HOST = "127.0.0.1";
 const BRIDGE_PORT = 41937;
-const BRIDGE_BASE = `${"http"}://${BRIDGE_HOST}:${BRIDGE_PORT}`;
+const BRIDGE_CANDIDATES = [
+  `${"http"}://127.0.0.1:${BRIDGE_PORT}`,
+  `${"http"}://localhost:${BRIDGE_PORT}`,
+];
+let BRIDGE_BASE = BRIDGE_CANDIDATES[0];
+let reconnectTimer = null;
+
+async function fetchBridge(path, init = {}, timeoutMs = 1800) {
+  const order = [BRIDGE_BASE, ...BRIDGE_CANDIDATES.filter((b) => b !== BRIDGE_BASE)];
+  let lastErr = null;
+  for (const base of order) {
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), timeoutMs);
+    try {
+      const res = await fetch(`${base}${path}`, { ...init, signal: ctrl.signal, cache: "no-store" });
+      clearTimeout(timer);
+      if (res.ok) {
+        BRIDGE_BASE = base;
+        return res;
+      }
+      lastErr = new Error(`HTTP ${res.status}`);
+    } catch (err) {
+      clearTimeout(timer);
+      lastErr = err;
+    }
+  }
+  throw lastErr || new Error("bridge unreachable");
+}
 
 let bridgeOnline = false;
 let currentTab = null;
@@ -200,12 +226,13 @@ async function checkBridgeHealth() {
   text.textContent = "连接中...";
 
   try {
-    const ctrl = new AbortController();
-    const timer = setTimeout(() => ctrl.abort(), 1400);
-    const res = await fetch(`${BRIDGE_BASE}/api/health`, { signal: ctrl.signal });
-    clearTimeout(timer);
+    const res = await fetchBridge("/api/health", {}, 1600);
     const data = await res.json();
     if (res.ok && data.ok) {
+      if (reconnectTimer) {
+        clearTimeout(reconnectTimer);
+        reconnectTimer = null;
+      }
       bridgeOnline = true;
       pill.className = "status-pill online";
       text.textContent = `智匣已连接 · ${data.web_count ?? 0} 站`;
@@ -275,10 +302,20 @@ async function checkBridgeHealth() {
 
   bridgeOnline = false;
   pill.className = "status-pill offline";
-  text.textContent = "离线暂存模式";
+  text.textContent = "离线暂存模式（自动重连中）";
   offlineBanner.classList.remove("hidden");
   refreshOfflineQueueBadge();
   updateClipButtonState();
+  if (reconnectTimer) clearTimeout(reconnectTimer);
+  reconnectTimer = setTimeout(() => {
+    checkBridgeHealth().then((online) => {
+      if (online) {
+        vaultCache = null;
+        prefetchVaultCache();
+        checkCurrentUrlInVault();
+      }
+    });
+  }, 2500);
   return false;
 }
 
